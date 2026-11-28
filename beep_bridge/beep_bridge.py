@@ -78,6 +78,16 @@ FORWARD_CORRIDOR_M = max(FOOTPRINT_FRONT_M, clearance_setting("BEEP_FORWARD_CORR
 TURN_SWEEP_M = clearance_setting("BEEP_TURN_SWEEP_M", 0.28, 0.22)
 TURN_START_CLEARANCE_M = max(TURN_SWEEP_M,
     clearance_setting("BEEP_TURN_START_CLEARANCE_M", 0.28, 0.22))
+EARLY_DIAGONAL_TURN_M = max(FORWARD_CORRIDOR_M,
+    clearance_setting("BEEP_EARLY_DIAGONAL_TURN_M", 0.53, 0.45))
+# In-place yaw has a separate floor from forward-curving; its use in marking
+# and other non-recovery turns is not physically commissioned either.
+# The 0.22 m admission margin and 0.20 m in-turn floor are uncommissioned
+# body-envelope assumptions; do not relax the 0.28 m curve/sweep floor.
+RECOVERY_TURN_SWEEP_M = max(HARD_CLEARANCE_M,
+    clearance_setting("BEEP_RECOVERY_TURN_SWEEP_M", 0.20, 0.20))
+RECOVERY_TURN_START_M = max(RECOVERY_TURN_SWEEP_M,
+    clearance_setting("BEEP_RECOVERY_TURN_START_M", 0.22, 0.22))
 SIDE_STEER_M = clearance_setting("BEEP_SIDE_STEER_M", 0.36, 0.26)
 ESCAPE_CLEARANCE_GAIN_M = max(0.08, float(os.environ.get("BEEP_ESCAPE_CLEARANCE_GAIN_M", "0.08")))
 BACKOFF_MAX_FRONT_LOSS_M = max(0.02, float(os.environ.get("BEEP_BACKOFF_MAX_FRONT_LOSS_M", "0.12")))
@@ -197,7 +207,7 @@ _motion_lease_sequence = 0
 events = deque(maxlen=300)
 last_run = None
 state = {
-    "version": "0.22.16-idle-gesture-preflight-fence-offline",
+    "version": "0.22.17-early-diagonal-avoidance",
     "started_at": time.time(),
     "last_command": None,
     "last_command_at": None,
@@ -509,7 +519,7 @@ def motion_clearance_ok(action, sec):
                 sec[opposite] >= HARD_CLEARANCE_M and
                 sec["rear"] >= FOOTPRINT_REAR_M)
     if action in ("turnleft", "turnright"):
-        return min(sec.values()) >= TURN_SWEEP_M and sec["rear"] >= FOOTPRINT_REAR_M
+        return min(sec.values()) >= RECOVERY_TURN_SWEEP_M and sec["rear"] >= FOOTPRINT_REAR_M
     if action in ("curveleft", "curveright"):
         return (motion_clearance_ok("forward", sec) and
                 min(sec.values()) >= TURN_SWEEP_M and
@@ -2011,7 +2021,27 @@ def choose_explore_action(sectors):
     rear_escape_clear = rear >= FOOTPRINT_REAR_M and body_sides_clear
     sweep_min = min(front, fl, fr, left, right, rear)
 
+    # An in-place pivot must precede a narrowing forward curve, not rescue it
+    # at the hard floor. Require room on the destination side and the entire
+    # measured sweep, including the side opposite the intended turn.
+    if (front >= FORWARD_CORRIDOR_M and
+            FOOTPRINT_DIAGONAL_M <= min(fl, fr) < EARLY_DIAGONAL_TURN_M and
+            sweep_min >= RECOVERY_TURN_START_M):
+        turn = "turnright" if fl < fr else "turnleft"
+        destination = min(right, fr) if turn == "turnright" else min(left, fl)
+        if destination >= SIDE_STEER_M and motion_clearance_ok(turn, values):
+            return turn, 0.30, "early_diagonal_avoidance_" + ("right" if turn == "turnright" else "left")
+        return "stop", 0.0, "early_diagonal_turn_space_missing"
+
     if front_breach:
+        # Once a diagonal has crossed the ordinary forward floor, retain the
+        # separate recovery-turn margin only if the escape side is open.
+        if min(fl, fr) < FOOTPRINT_DIAGONAL_M and sweep_min >= RECOVERY_TURN_START_M:
+            turn = "turnright" if fl < fr else "turnleft"
+            destination = min(right, fr) if turn == "turnright" else min(left, fl)
+            if destination >= SIDE_STEER_M and motion_clearance_ok(turn, values):
+                return turn, 0.30, "front_diagonal_recovery_" + ("right" if turn == "turnright" else "left")
+            return "stop", 0.0, "front_diagonal_recovery_space_missing"
         if sweep_min >= TURN_START_CLEARANCE_M:
             if max(left, fl) >= max(right, fr):
                 return "turnleft", 0.30, "front_breach_sweep_left"
@@ -2534,6 +2564,7 @@ def can_continue_in_gait_curve(action, current_action, sectors):
     """Never override a turn/back decision with forward below its own packet fence."""
     sec = validated_sector_values(sectors)
     return bool(sec is not None and action == "forward" and
+                min(sec["front_left"], sec["front_right"]) >= EARLY_DIAGONAL_TURN_M and
                 current_action in ("curveleft", "curveright") and
                 motion_clearance_ok(current_action, sec))
 
@@ -3510,10 +3541,10 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
         if required is None:
             return {"ok": False, "mode": "guarded_slam_turn", "reason": "lidar_sector_missing_before_start",
                     "status": initial, "trace_tail": []}
-        if min(required.values()) < TURN_START_CLEARANCE_M:
+        if min(required.values()) < RECOVERY_TURN_START_M:
             nearest = min(required.values())
             return {"ok": False, "mode": "guarded_slam_turn",
-                    "reason": f"turn_start_clearance_rejected:{nearest:.3f}m<{TURN_START_CLEARANCE_M:.3f}m",
+                    "reason": f"turn_start_clearance_rejected:{nearest:.3f}m<{RECOVERY_TURN_START_M:.3f}m",
                     "status": initial, "trace_tail": []}
 
         start_yaw = float(pose["yaw"])
@@ -3542,7 +3573,7 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
                     reason = "lidar_sector_missing_during_turn"
                     break
                 nearest = min(required_sectors.values())
-                if nearest < TURN_SWEEP_M:
+                if nearest < RECOVERY_TURN_SWEEP_M:
                     reason = f"clearance_too_close:{nearest:.3f}"
                     break
                 pose = final_state.get("pose") or {}
@@ -3595,7 +3626,7 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
         if settled_sectors is None:
             settle_error = "settled_lidar_sector_missing"
             break
-        if min(settled_sectors.values()) < TURN_SWEEP_M:
+        if min(settled_sectors.values()) < RECOVERY_TURN_SWEEP_M:
             settle_error = "settled_clearance_below_turn_floor"
             break
         settled_pose = final_state.get("pose") or {}
@@ -3842,6 +3873,9 @@ class Handler(BaseHTTPRequestHandler):
                                                            "forward_corridor": FORWARD_CORRIDOR_M,
                                                            "turn_sweep": TURN_SWEEP_M,
                                                            "turn_start_clearance": TURN_START_CLEARANCE_M,
+                                                           "early_diagonal_turn": EARLY_DIAGONAL_TURN_M,
+                                                           "recovery_turn_start": RECOVERY_TURN_START_M,
+                                                           "recovery_turn_abort": RECOVERY_TURN_SWEEP_M,
                                                            "map_radius": ROBOT_FOOTPRINT_RADIUS_M},
                                 "motion_control": {
                                     "reverse_mode": "single_continuous_command",

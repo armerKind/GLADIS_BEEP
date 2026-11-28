@@ -135,7 +135,7 @@ class MarkObjectPlanTests(unittest.TestCase):
 
     def test_turn_rejects_clearance_below_start_margin_before_command(self):
         sectors = {name: 0.8 for name in ("front", "front_left", "front_right", "left", "right", "rear")}
-        sectors["right"] = bridge.TURN_START_CLEARANCE_M - 0.01
+        sectors["right"] = bridge.RECOVERY_TURN_START_M - 0.01
         status = {"scan_seen": True, "scan_age_s": 0.01, "sectors": sectors,
                   "slam": {"active": True, "pose_valid": True, "usable": True},
                   "pose": {"yaw": 0.0}}
