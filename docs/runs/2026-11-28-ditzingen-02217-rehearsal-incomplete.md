@@ -1,0 +1,20 @@
+# Ditzingen supervised dress rehearsal — 0.22.17 patrol incomplete
+
+Date: 2026-11-28 (host CET). Operator Max confirmed an upright BEEP, clear floor, secured cables and supervision before motion; after the one stand command, he separately confirmed physical stability. This is a **failed 35-second patrol**, not a clean dress rehearsal.
+
+## Deployment and preflight
+
+- Approved host commit: `c18bc75` (`0.22.17-early-diagonal-avoidance`, 509 host tests). Deployed **only** `beep_bridge/beep_bridge.py` from that commit via Tailscale/Jupyter to `/home/pi/beep_bridge/beep_bridge.py` (SHA-256 `c9df6dc32f19bc84e72252bd2f29d65ad5f963877c9424b4767b1c28bdca86f0`). A backup of the previous 0.22.16 file was made as `beep_bridge.py.bak_pre_0_22_17` on BEEP. Remote Python compilation and bridge service restart succeeded.
+- Cold-start `/status`: version `0.22.17-early-diagonal-avoidance`, boot ID `3a6646d8776c46fabccf049e83c9a011`, `moving=false`, `motion_lease_id=null`, `posture_uncertain=true`. Config readback: early diagonal 0.53 m, recovery admission 0.22 m, recovery abort 0.20 m, forward-curve sweep 0.28 m.
+- After operator floor confirmation: one `POST /posture {"posture":"stand"}` succeeded. Subsequent `/mission` readback: standing, uncertainty false, no motion lease/mission, fresh LiDAR scan (0.091 s), usable SLAM with verified map revision and a stationary preflight token tied to this boot ID. Operator confirmed stable physical stance before patrol.
+
+## Patrol and privacy
+
+- Launched `scripts/run_beep_explore.py --base-url http://100.100.141.33:8766 --no-cloud-vision --duration 35 --memory-file /home/max/.hermes/profiles/sol/beep_memory_bank.json --output-root /home/max/.hermes/profiles/sol/cache/scratch/ditzingen-dress-rehearsal-02217`.
+- Child summary: `vision_mode=no_cloud_vision`, zero captures, zero inferences, `dispatch_performed=false`; no cloud vision calls by this runner. Summary path: `.../ditzingen-dress-rehearsal-02217/20261128T122038-moving-f94a24b9/summary.json` (the reported `agent_session.json` was not present on inspection).
+- Mission `mission-3a6646d8776c46fabccf049e83c9a011-1` was accepted. The CLI exited 1 with `motion_outcome=failed`, `motion_reason=escape_attempt_limit`, `perception_outcome=completed`, `original_lease_released=true`. Bridge result: `failed` after **28.53 s**, not the requested 35 s. Last command `app:stop`; fresh independent readback showed `moving=false`, no lease, `posture=standing`, fresh LiDAR and verified usable SLAM. At 12:23:53 CET: scan age 0.004 s, SLAM pose age 0.074 s. These are software observations; Max separately confirmed upright stability and **no contact**.
+
+## Trace finding and hold
+
+- The new avoidance path was exercised. As front-left narrowed from about 0.73 to 0.55 m, BEEP stopped the forward curve and attempted a pure right yaw at about 0.50 m front-left instead of continuing the old forward curve down to 0.28 m. The first right yaw returned `settled_turn_below_minimum:10.3deg`; a left alternate reached 31.5 degrees. Later right yaw again produced under-minimum settled progress (12.8 degrees), followed by left alternate progress. A second approach triggered right yaw at about 0.50 m front-left; after a 17.3-degree right yaw, alternating left/right recovery caused another under-minimum settled right turn (12.0 degrees), then a left alternate reached 33.9 degrees. Trace: 34 actions, including 10 right curves, 3 left curves, 8 forward segments, 10 turns and 3 stop/reassess events. The controller stopped on `escape_attempt_limit` rather than a clearance abort.
+- Do **not** infer from this that every 0.20–0.22 m pivot is physically safe: those margins are host-tested, not swept-body commissioned. The trace suggests repeated right-yaw progress/reassessment and alternating recovery as the next offline investigation. No further patrol, stationary wave, Ditzingen/G1 audio greeting, stand recovery cycle or children’s voice relay was attempted, because the prerequisite of a clean patrol was not met. Hold subsequent physical activity pending an explicit new decision.
