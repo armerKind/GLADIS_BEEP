@@ -207,7 +207,7 @@ _motion_lease_sequence = 0
 events = deque(maxlen=300)
 last_run = None
 state = {
-    "version": "0.22.18-hysteresis-backup-yield",
+    "version": "0.22.19-backoff-turn-handoff",
     "started_at": time.time(),
     "last_command": None,
     "last_command_at": None,
@@ -2704,19 +2704,20 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 if backup_attempted and action == "back" and why == "open_rear_backup_before_pivot":
                     action, duration, why = choose_explore_action(sec, allow_open_rear_backup=False)
                 remaining = max_duration - (time.time() - started)
-                if action == "forward":
-                    # A genuinely clear corridor ends the pivot commitment;
-                    # packet admission still checks the live full envelope.
-                    forced_turn_action = None
-                    committed_turn = None
-                    pivot_started = None
-                    pivot_degrees = 0.0
                 if (forced_turn_action and scan_ok(st) and slam_ok(st) and
                         validated_sector_values(sec) is not None and
                         min(sec.values()) >= TURN_START_CLEARANCE_M and
                         not st.get("fall_suspected") and st.get("moving") is False):
                     action, duration, why = forced_turn_action, 2.5, "turn_after_stopped_backoff"
                     forced_turn_action = None
+                if action == "forward":
+                    # Only an actual forward decision may retire a pending
+                    # backoff-to-turn handoff, never a planner suggestion that
+                    # is about to be overridden by the validated handoff.
+                    forced_turn_action = None
+                    committed_turn = None
+                    pivot_started = None
+                    pivot_degrees = 0.0
                 if committed_turn and action in ('turnleft', 'turnright', 'back', 'backward'):
                     # An escape pivot must not become a newly available backup
                     # halfway through its bounded, already-validated yaw.
@@ -2853,6 +2854,10 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     "supervisor_reason": supervised["reason"],
                     "recovery_attempts": supervised.get("attempts"),
                 })
+                if action in ("back", "backward"):
+                    # A partially successful backoff that misses its required
+                    # gain must not be repeated into the same pocket.
+                    backup_attempted = True
                 if not supervised["ok"]:
                     if action in ("turnleft", "turnright"):
                         # A weak or wrong-way yaw does not justify an opposite
@@ -2879,8 +2884,6 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                             reason = 'pivot_cap_no_clearance'
                             break
                         committed_turn = None
-                elif action in ("back", "backward"):
-                    backup_attempted = True
                 if not progress:
                     reason = "escape_no_progress"
                     break

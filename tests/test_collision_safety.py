@@ -233,6 +233,42 @@ class CollisionSafetyTests(unittest.TestCase):
                         dict(scene, right=.239), dict(scene, rear=None)):
             self.assertNotEqual(bridge.choose_explore_action(blocked)[0], 'back')
 
+    def test_incomplete_reverse_handoff_turns_before_forward_reapproach(self):
+        # 0.22.18 live run: a partial backup gained ~0.07 m, below the required
+        # gain, then the planner's newly clear forward result erased its turn.
+        before = {'front': .499, 'front_left': .510, 'front_right': .597,
+                  'left': 1.048, 'right': .570, 'rear': 1.535}
+        after = {'front': .570, 'front_left': .582, 'front_right': .643,
+                 'left': 1.096, 'right': .578, 'rear': 1.476}
+        phase = [0]
+        def status():
+            return {'moving': False, 'scan_seen': True, 'scan_age_s': .01,
+                    'scan_count': 10, 'sectors': after if phase[0] else before,
+                    'pose': {'x': 0., 'y': 0., 'yaw': 0.},
+                    'slam': {'usable': True, 'pose_valid': True,
+                             'pose_age_s': .01, 'map_age_s': .01}}
+        def incomplete_reverse(*args):
+            phase[0] = 1
+            return {'ok': False, 'reason': 'reverse_clearance_gain_not_reached',
+                    'elapsed_s': 1.2}
+        decisions = [('back', 1.2, 'open_rear_backup_before_pivot'),
+                     ('forward', .5, 'full_body_corridor_clear'),
+                     ('stop', 0., 'fixture_done')]
+        with patch.object(bridge, 'snapshot', side_effect=status), \
+                patch.object(bridge, 'choose_explore_action', side_effect=decisions), \
+                patch.object(bridge, 'continuous_reverse_escape', side_effect=incomplete_reverse) as reverse, \
+                patch.object(bridge, 'guarded_slam_turn', return_value={
+                    'ok': True, 'reason': 'target_reached:20deg', 'elapsed_s': 1.0}) as turn, \
+                patch.object(bridge, 'supervise_lidar_forward') as forward, \
+                patch.object(bridge, 'stop_burst'):
+            result = bridge.lidar_walk(max_duration=10, save=False)
+        self.assertEqual(result['reason'], 'fixture_done')
+        self.assertEqual([x['action'] for x in result['trace']],
+                         ['back', 'stop_reassess', 'turnleft', 'stop'])
+        self.assertEqual(turn.call_args.kwargs['turn'], 'left')
+        reverse.assert_called_once()
+        forward.assert_not_called()
+
     def test_reverse_packet_rejects_close_rear_or_side(self):
         scene = {'front': .742, 'front_left': .514, 'front_right': .715,
                  'left': .537, 'right': 1.177, 'rear': 1.65}

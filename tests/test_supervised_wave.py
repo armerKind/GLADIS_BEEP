@@ -8,7 +8,7 @@ import tempfile
 
 
 def state(now=10.):
-    return {'mission':None,'status':{'version':'0.22.18-hysteresis-backup-yield',
+    return {'mission':None,'status':{'version':'0.22.19-backoff-turn-handoff',
       'boot_id':'boot','robot_monotonic_s':now,
       'moving':False,'motion_lease_id':None,'posture':'standing',
       'posture_uncertain':False,'fall_suspected':False,'scan_age_s':.1,
