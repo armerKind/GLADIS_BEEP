@@ -401,6 +401,32 @@ class FrontierIntegrationTests(unittest.TestCase):
         self.assertEqual(bridge.mission_snapshot()["state"], "cancelled")
         self.assertIsNone(bridge.active_motion_lease())
 
+    def test_five_minute_coverage_worker_preserves_duration_and_releases_lease(self):
+        observed = []
+        with patch.object(bridge, 'snapshot', return_value={
+                'scan_seen': True, 'scan_age_s': .01,
+                'slam': {'usable': True},
+                'sectors': dict.fromkeys(('front', 'front_left', 'front_right',
+                                          'left', 'right', 'rear'), 1.2)}), \
+                patch.object(bridge, 'scan_ok', return_value=True), \
+                patch.object(bridge, 'slam_ok', return_value=True), \
+                patch.object(bridge, 'lidar_walk', side_effect=lambda **kw: (
+                    observed.append(kw) or {'ok': True, 'reason': 'max_duration'})), \
+                patch.object(bridge, 'stop_burst', return_value=None):
+            accepted = bridge.start_autonomous_mission('coverage', 300, min_duration=300, save=False)
+            self.assertTrue(accepted['accepted'])
+            with bridge.mission_lock:
+                mission = bridge._active_mission or bridge._latest_mission
+                thread = mission['thread']
+            thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(bridge.mission_snapshot()['state'], 'completed')
+        self.assertEqual(bridge.mission_snapshot()['duration_s'], 300.0)
+        self.assertEqual(observed[0]['max_duration'], 300.0)
+        self.assertEqual(observed[0]['min_duration'], 300.0)
+        self.assertTrue(observed[0]['coverage_goal'])
+        self.assertIsNone(bridge.active_motion_lease())
+
     def test_frontier_mission_runs_planner_under_its_own_fenced_lease(self):
         entered = threading.Event()
         release = threading.Event()

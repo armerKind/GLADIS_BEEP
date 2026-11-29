@@ -207,7 +207,7 @@ _motion_lease_sequence = 0
 events = deque(maxlen=300)
 last_run = None
 state = {
-    "version": "0.22.17-early-diagonal-avoidance",
+    "version": "0.22.18-hysteresis-backup-yield",
     "started_at": time.time(),
     "last_command": None,
     "last_command_at": None,
@@ -2010,7 +2010,7 @@ def validated_sector_values(sectors):
     return values
 
 
-def choose_explore_action(sectors):
+def choose_explore_action(sectors, *, allow_open_rear_backup=True):
     values = validated_sector_values(sectors)
     if values is None:
         return "stop", 0.0, "lidar_sector_missing_or_invalid"
@@ -2020,6 +2020,16 @@ def choose_explore_action(sectors):
     body_sides_clear = min(left, right) >= FOOTPRINT_SIDE_M
     rear_escape_clear = rear >= FOOTPRINT_REAR_M and body_sides_clear
     sweep_min = min(front, fl, fr, left, right, rear)
+
+    # A roomy rear is a genuine escape route even before the front reaches its
+    # collision floor. Require extra admission room; the packet and continuous
+    # reverse guards still enforce the rear/side envelope and heading/progress.
+    if (allow_open_rear_backup and
+            (front < FORWARD_CORRIDOR_M or min(fl, fr) < EARLY_DIAGONAL_TURN_M) and
+            rear >= max(0.90, FOOTPRINT_REAR_M) and
+            min(left, right) >= max(SIDE_STEER_M, FOOTPRINT_SIDE_M) and
+            motion_clearance_ok("back", values)):
+        return "back", REVERSE_ESCAPE_MAX_S, "open_rear_backup_before_pivot"
 
     # An in-place pivot must precede a narrowing forward curve, not rescue it
     # at the hard floor. Require room on the destination side and the entire
@@ -2569,6 +2579,36 @@ def can_continue_in_gait_curve(action, current_action, sectors):
                 motion_clearance_ok(current_action, sec))
 
 
+def sudden_forward_blockage(previous, current):
+    """Detect an abrupt new obstacle, not gradual approach to fixed furniture."""
+    old = validated_sector_values(previous)
+    new = validated_sector_values(current)
+    return bool(old is not None and new is not None and
+                old["front"] >= FORWARD_CORRIDOR_M and
+                min(old["front_left"], old["front_right"]) >= EARLY_DIAGONAL_TURN_M and
+                any(old[key] - new[key] >= 0.25 and new[key] < 0.80
+                    for key in ("front", "front_left", "front_right")))
+
+
+def clean_forward_progress(before_pose, after_pose, supervised):
+    """Reset the stuck budget only for measured, forward-directed travel."""
+    if not supervised.get("ok") or float(supervised.get("elapsed_s", 0.0)) < 0.30:
+        return False
+    try:
+        x, y, yaw = (float(before_pose[k]) for k in ("x", "y", "yaw"))
+        dx = float(after_pose["x"]) - x
+        dy = float(after_pose["y"]) - y
+        final_yaw = float(after_pose["yaw"])
+    except (TypeError, ValueError, KeyError):
+        return False
+    if not all(math.isfinite(v) for v in (x, y, yaw, dx, dy, final_yaw)):
+        return False
+    along = dx * math.cos(yaw) + dy * math.sin(yaw)
+    sideways = abs(-dx * math.sin(yaw) + dy * math.cos(yaw))
+    return (0.025 <= along <= 0.50 and sideways <= 0.08 and
+            abs(norm_angle(final_yaw - yaw)) <= math.radians(15))
+
+
 def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=60.0,
                coverage_window=45.0, min_growth_cells=150):
     """Fluent local walk, optionally stopped by guarded-SLAM coverage plateau."""
@@ -2586,6 +2626,11 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
     total_escape_actions = 0
     packet_veto_retries = 0
     forced_turn_action = None
+    committed_turn = None
+    pivot_started = None
+    pivot_degrees = 0.0
+    backup_attempted = False
+    last_forward_sectors = None
     consecutive_backoff_turn_handoffs = 0
     consecutive_turn_recoveries = 0
     coverage_samples = deque()
@@ -2626,18 +2671,67 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                         reason = "coverage_plateau"
                         break
                 sec = st.get("sectors") or {}
+                if last_forward_sectors is not None and sudden_forward_blockage(last_forward_sectors, sec):
+                    # Yield to a possible person without consuming an escape
+                    # action. Neutralize the translating gait before waiting.
+                    stop_burst(2)
+                    current_action = None
+                    last_forward_sectors = None
+                    yield_deadline = time.monotonic() + min(
+                        2.5, max(0.0, max_duration - (time.time() - started)))
+                    while time.monotonic() < yield_deadline:
+                        if motion_is_cancelled():
+                            reason = "motion_cancelled"
+                            break
+                        time.sleep(0.10)
+                        st = snapshot()
+                        if (not scan_ok(st) or st.get("fall_suspected") or
+                                (coverage_goal and not slam_ok(st))):
+                            reason = "sensor_invalid_during_yield"
+                            break
+                        sec = st.get("sectors") or {}
+                        if (validated_sector_values(sec) is not None and
+                                motion_clearance_ok("forward", sec) and
+                                min(sec["front_left"], sec["front_right"]) >= EARLY_DIAGONAL_TURN_M):
+                            break
+                    trace.append({"action": "yield_wait", "why": "sudden_forward_blockage",
+                                  "sectors": sec})
+                    if reason != "max_duration":
+                        break
+                    if time.time() - started >= max_duration:
+                        break
                 action, duration, why = choose_explore_action(sec)
+                if backup_attempted and action == "back" and why == "open_rear_backup_before_pivot":
+                    action, duration, why = choose_explore_action(sec, allow_open_rear_backup=False)
                 remaining = max_duration - (time.time() - started)
                 if action == "forward":
-                    # Fresh full-corridor progress is preferable to another
-                    # recovery pivot; the forward packet fence still applies.
+                    # A genuinely clear corridor ends the pivot commitment;
+                    # packet admission still checks the live full envelope.
                     forced_turn_action = None
+                    committed_turn = None
+                    pivot_started = None
+                    pivot_degrees = 0.0
                 if (forced_turn_action and scan_ok(st) and slam_ok(st) and
                         validated_sector_values(sec) is not None and
                         min(sec.values()) >= TURN_START_CLEARANCE_M and
                         not st.get("fall_suspected") and st.get("moving") is False):
-                    action, duration, why = forced_turn_action, 2.5, "alternate_after_ineffective_turn"
+                    action, duration, why = forced_turn_action, 2.5, "turn_after_stopped_backoff"
                     forced_turn_action = None
+                if committed_turn and action in ('turnleft', 'turnright', 'back', 'backward'):
+                    # An escape pivot must not become a newly available backup
+                    # halfway through its bounded, already-validated yaw.
+                    destination = (min(sec["left"], sec["front_left"]) if committed_turn == "turnleft"
+                                   else min(sec["right"], sec["front_right"]))
+                    if (destination < SIDE_STEER_M or
+                            not motion_clearance_ok(committed_turn, sec) or
+                            min(sec.values()) < RECOVERY_TURN_START_M):
+                        reason = "committed_turn_space_missing"
+                        break
+                    action, why = committed_turn, "committed_escape_pivot"
+                elif action in ('turnleft', 'turnright') and why != 'turn_after_stopped_backoff':
+                    committed_turn = action
+                    pivot_started = time.monotonic()
+                    pivot_degrees = 0.0
                 if can_continue_in_gait_curve(action, current_action, sec):
                     action, why = "forward", "continue_in_gait_curve"
                 if action == "stop":
@@ -2647,8 +2741,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     trace.append({"action": "stop", "why": why, "sectors": sec})
                     break
                 if action == "forward":
-                    last_escape_action = None
-                    consecutive_escape_actions = 0
+                    before_forward_pose = pose_copy()
                     desired_action = choose_fluent_steering(
                         sec, current_action=current_action, bias=active_mission_bias(),
                         yaw=(st.get("pose") or {}).get("yaw"))
@@ -2681,6 +2774,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     trace.append({"action": desired_action, "gait_started": gait_started,
                                   "duration": round(float(supervised.get("elapsed_s", 0.0)), 3),
                                   "why": why, "sectors": sec})
+                    last_forward_sectors = sec
                     if not supervised["ok"]:
                         stop_burst(2)
                         current_action = None
@@ -2692,9 +2786,13 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                         reason = str(supervised["reason"])
                         break
                     packet_veto_retries = 0
-                    consecutive_backoff_turn_handoffs = 0
-                    consecutive_turn_recoveries = 0
-                    total_escape_actions = 0
+                    if clean_forward_progress(before_forward_pose, pose_copy(), supervised):
+                        last_escape_action = None
+                        consecutive_escape_actions = 0
+                        consecutive_backoff_turn_handoffs = 0
+                        consecutive_turn_recoveries = 0
+                        total_escape_actions = 0
+                        backup_attempted = False
                     continue
                 total_escape_actions += 1
                 if total_escape_actions > 4:
@@ -2708,7 +2806,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 else:
                     last_escape_action = action
                     consecutive_escape_actions = 1
-                if consecutive_escape_actions > 2:
+                if consecutive_escape_actions > 3:
                     reason = "repeated_escape_action_stop"
                     trace.append({"action": "stop", "why": reason,
                                   "attempted_action": action, "sectors": sec})
@@ -2757,19 +2855,9 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 })
                 if not supervised["ok"]:
                     if action in ("turnleft", "turnright"):
-                        # The turn itself stopped; repeat stop before consulting
-                        # a fresh post-stop scan for a bounded opposite turn.
+                        # A weak or wrong-way yaw does not justify an opposite
+                        # turn. Keep the commitment bounded and fail closed.
                         stop_burst(2)
-                        after_stop = snapshot()
-                        alternative = turn_failure_reassessment(action, supervised, after_stop)
-                        if alternative and consecutive_turn_recoveries < 2:
-                            consecutive_turn_recoveries += 1
-                            forced_turn_action = alternative
-                            trace.append({"action": "stop_reassess", "why": supervised["reason"],
-                                          "next_turn": alternative,
-                                          "consecutive_turn_recoveries": consecutive_turn_recoveries,
-                                          "sectors": after_stop.get("sectors") or {}})
-                            continue
                     if action in ("back", "backward") and consecutive_backoff_turn_handoffs < 2:
                         forced_turn_action = turn_after_stopped_backoff(supervised, snapshot())
                         if forced_turn_action is not None:
@@ -2781,12 +2869,18 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     reason = str(supervised["reason"])
                     break
                 if action in ("turnleft", "turnright"):
-                    before_front = sum(float(sec[name]) for name in
-                                       ("front", "front_left", "front_right")) / 3.0
-                    after_front = sum(float(after_sectors[name]) for name in
-                                      ("front", "front_left", "front_right")) / 3.0
-                    if after_front < before_front + 0.03:
-                        forced_turn_action = "turnright" if action == "turnleft" else "turnleft"
+                    if before_pose and after_pose and before_pose.get("yaw") is not None and after_pose.get("yaw") is not None:
+                        pivot_degrees += abs(math.degrees(norm_angle(
+                            float(after_pose["yaw"]) - float(before_pose["yaw"]))))
+                    if pivot_degrees >= 60.0 or (pivot_started is not None and time.monotonic() - pivot_started >= 7.5):
+                        # Never start another turn series after a bounded pivot.
+                        if (choose_explore_action(after_sectors, allow_open_rear_backup=False)[0] != 'forward' or
+                                not motion_clearance_ok('forward', after_sectors)):
+                            reason = 'pivot_cap_no_clearance'
+                            break
+                        committed_turn = None
+                elif action in ("back", "backward"):
+                    backup_attempted = True
                 if not progress:
                     reason = "escape_no_progress"
                     break

@@ -183,6 +183,27 @@ class ConcurrentExploreTests(unittest.TestCase):
         self.assertEqual([path for path, _ in bridge.calls],
                          ['/mission/start', '/mission/cancel'])
 
+    def test_five_minute_no_cloud_contract_and_terminal_release(self):
+        bridge = FakeBridge()
+        args = options()
+        args.duration = 300
+        args.no_cloud_vision = True
+        def child(command, **kwargs):
+            self.assertEqual(command[command.index('--duration') + 1], '300')
+            self.assertIn('--no-cloud-vision', command)
+            self.assertEqual(kwargs['timeout'], 300 + args.timeout + 15)
+            assert bridge.active is not None
+            bridge.active['state'] = 'completed'
+            bridge.lease = None
+            return subprocess.CompletedProcess(command, 0, stdout='{}', stderr='')
+        result = run(args, adapter=bridge, runner=child)
+        self.assertEqual(bridge.calls, [('/mission/start', {
+            'mode': 'coverage', 'duration_s': 300, 'min_duration': 300,
+            'save': False})])
+        self.assertEqual(result['motion_outcome'], 'completed')
+        self.assertTrue(result['original_lease_released'])
+        self.assertFalse(result['cleanup_requested'])
+
     def test_failed_motion_is_nonzero_even_when_vision_exits_cleanly(self):
         bridge = FakeBridge()
         def child(command, **_kwargs):

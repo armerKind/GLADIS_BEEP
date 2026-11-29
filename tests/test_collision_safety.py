@@ -127,6 +127,67 @@ class CollisionSafetyTests(unittest.TestCase):
         self.assertEqual(calls[:3], [('curve', 'right'), ('stop', 2), ('turn', 'right')])
         self.assertEqual([x['action'] for x in result['trace'][:2]], ['curveright', 'turnright'])
 
+    def test_yield_wait_on_sudden_obstacle_resumes_without_escape_budget(self):
+        clear = {'front': 1.2, 'front_left': 1.1, 'front_right': 1.2,
+                 'left': .7, 'right': .7, 'rear': 1.1}
+        blocked = dict(clear, front=.5)
+        phase = [0]
+        clock = [0.0]
+        calls = []
+        def status():
+            return {'scan_seen': True, 'scan_age_s': .01, 'scan_count': 10,
+                    'sectors': blocked if phase[0] == 1 else clear,
+                    'moving': False, 'pose': {'x': 0., 'y': 0., 'yaw': 0.},
+                    'slam': {'usable': True, 'pose_valid': True,
+                             'pose_age_s': .01, 'map_age_s': .01}}
+        def supervise(*args, **kwargs):
+            if phase[0] == 0:
+                phase[0] = 1
+                return {'ok': True, 'reason': 'window_complete', 'elapsed_s': .5}
+            return {'ok': False, 'reason': 'test_done', 'elapsed_s': .1}
+        def sleep(dt):
+            clock[0] += dt
+            if clock[0] >= .3:
+                phase[0] = 2
+        with patch.object(bridge, 'snapshot', side_effect=status), \
+                patch.object(bridge, 'apply_navigation_course', side_effect=lambda *a: (calls.append('forward') or ('forward', True))), \
+                patch.object(bridge, 'supervise_lidar_forward', side_effect=supervise), \
+                patch.object(bridge, 'stop_burst', side_effect=lambda n=3: calls.append('stop')), \
+                patch.object(bridge.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(bridge.time, 'sleep', side_effect=sleep):
+            result = bridge.lidar_walk(max_duration=5, save=False)
+        self.assertEqual(result['reason'], 'test_done')
+        self.assertEqual([x['action'] for x in result['trace'] if x['action'] == 'yield_wait'], ['yield_wait'])
+        self.assertEqual(calls[:3], ['forward', 'stop', 'forward'])
+        self.assertLess(clock[0], 2.5)
+
+    def test_persistent_sudden_obstacle_yields_then_guarded_backoff(self):
+        clear = {'front': 1.2, 'front_left': 1.1, 'front_right': 1.2,
+                 'left': .7, 'right': .7, 'rear': 1.1}
+        blocked = dict(clear, front=.5, front_left=.5)
+        phase = [0]
+        clock = [0.0]
+        with patch.object(bridge, 'snapshot', side_effect=lambda: {
+                'scan_seen': True, 'scan_age_s': .01, 'scan_count': 10,
+                'sectors': clear if phase[0] == 0 else blocked,
+                'moving': False, 'pose': {'x': 0., 'y': 0., 'yaw': 0.},
+                'slam': {'usable': True, 'pose_valid': True,
+                         'pose_age_s': .01, 'map_age_s': .01}}), \
+                patch.object(bridge, 'apply_navigation_course', return_value=('forward', True)), \
+                patch.object(bridge, 'supervise_lidar_forward', side_effect=lambda *a, **k: (
+                    phase.__setitem__(0, 1) or {'ok': True, 'reason': 'window_complete', 'elapsed_s': .5})), \
+                patch.object(bridge, 'continuous_reverse_escape', return_value={
+                    'ok': False, 'reason': 'reverse_clearance_gain_not_reached', 'elapsed_s': .4}) as reverse, \
+                patch.object(bridge, 'stop_burst'), \
+                patch.object(bridge.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(bridge.time, 'sleep', side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)):
+            result = bridge.lidar_walk(max_duration=5, save=False)
+        self.assertEqual([x['action'] for x in result['trace'][:3]],
+                         ['forward', 'yield_wait', 'back'])
+        self.assertGreaterEqual(clock[0], 2.5)
+        reverse.assert_called_once()
+        self.assertNotEqual(result['reason'], 'escape_attempt_limit')
+
     def test_reverse_front_proximity_floor_and_two_distinct_loss_scans(self):
         baseline = {"front": 0.95, "front_left": 0.75, "front_right": 0.92,
                     "left": 0.6, "right": 0.6, "rear": 0.8}
@@ -159,7 +220,116 @@ class CollisionSafetyTests(unittest.TestCase):
         action, duration, reason = bridge.choose_explore_action(FRONT_BLOCKED_REAR_CLEAR)
         self.assertEqual(action, "back")
         self.assertEqual(duration, bridge.REVERSE_ESCAPE_MAX_S)
-        self.assertEqual(reason, "front_footprint_breach_backoff")
+        self.assertEqual(reason, "open_rear_backup_before_pivot")
+
+    def test_recorded_living_room_open_rear_backs_before_any_pivot(self):
+        # Retry trace at the first ineffective right pivot, with a clear rear.
+        scene = {'front': .742, 'front_left': .514, 'front_right': .715,
+                 'left': .537, 'right': 1.177, 'rear': 1.65}
+        self.assertEqual(bridge.choose_explore_action(scene)[0], 'back')
+        self.assertEqual(bridge.choose_explore_action(
+            scene, allow_open_rear_backup=False)[0], 'turnright')
+        for blocked in (dict(scene, rear=.279), dict(scene, left=.239),
+                        dict(scene, right=.239), dict(scene, rear=None)):
+            self.assertNotEqual(bridge.choose_explore_action(blocked)[0], 'back')
+
+    def test_reverse_packet_rejects_close_rear_or_side(self):
+        scene = {'front': .742, 'front_left': .514, 'front_right': .715,
+                 'left': .537, 'right': 1.177, 'rear': 1.65}
+        lease = bridge.begin_motion('test', max_duration=5)
+        try:
+            for sec, allowed in ((scene, True), (dict(scene, rear=.279), False),
+                                 (dict(scene, left=.239), False),
+                                 (dict(scene, right=.239), False)):
+                with patch.object(bridge, 'snapshot', return_value={
+                        'scan_seen': True, 'scan_age_s': .01, 'sectors': sec,
+                        'slam': {'usable': True}}):
+                    if allowed:
+                        bridge.app_packet_guard('back', lease, lease.deadline)
+                    else:
+                        with self.assertRaises(bridge.AppPacketCollisionVeto):
+                            bridge.app_packet_guard('back', lease, lease.deadline)
+        finally:
+            bridge.end_motion(lease)
+
+    def test_sudden_blockage_requires_clear_prior_forward_corridor(self):
+        clear = {'front': 1.2, 'front_left': 1.1, 'front_right': 1.2,
+                 'left': .7, 'right': .7, 'rear': 1.1}
+        blocked = dict(clear, front=.50)
+        self.assertTrue(bridge.sudden_forward_blockage(clear, blocked))
+        self.assertFalse(bridge.sudden_forward_blockage(dict(clear, front=.4), blocked))
+        self.assertFalse(bridge.sudden_forward_blockage(clear, dict(clear, front=.96)))
+        self.assertFalse(bridge.sudden_forward_blockage(clear, dict(blocked, rear=None)))
+
+    def test_forward_reset_requires_measured_translation_not_just_ok_receipt(self):
+        good = {'ok': True, 'elapsed_s': .5}
+        a = {'x': 0., 'y': 0., 'yaw': 0.}
+        self.assertFalse(bridge.clean_forward_progress(a, a, good))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': .02, 'y': 0., 'yaw': 0.}, good))
+        self.assertTrue(bridge.clean_forward_progress(a, {'x': .045, 'y': 0., 'yaw': 0.}, good))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': 0., 'y': .045, 'yaw': 0.}, good))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': -.045, 'y': 0., 'yaw': 0.}, good))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': .045, 'y': 0., 'yaw': 0.4}, good))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': .045, 'y': 0., 'yaw': 0.},
+                                                       {'ok': False, 'elapsed_s': .5}))
+        self.assertFalse(bridge.clean_forward_progress(a, {'x': .045, 'y': 0., 'yaw': 0.},
+                                                       {'ok': True, 'elapsed_s': .1}))
+
+    def test_clean_forward_window_resets_only_consecutive_escape_budget(self):
+        scene = {'front': .7, 'front_left': .5, 'front_right': .9,
+                 'left': .6, 'right': 1.2, 'rear': .8}
+        position = {'x': 0., 'y': 0., 'yaw': 0.}
+        choices = [('turnright', .3, 'recovery')] * 3 + [
+            ('forward', .5, 'clear_corridor')] + [
+            ('turnright', .3, 'recovery')] * 3 + [('stop', 0., 'fixture_done')]
+        def status():
+            return {'scan_seen': True, 'scan_age_s': .01, 'scan_count': 10,
+                    'sectors': scene, 'moving': False, 'pose': dict(position),
+                    'slam': {'usable': True, 'pose_valid': True,
+                             'pose_age_s': .01, 'map_age_s': .01}}
+        def turn(**kwargs):
+            position['yaw'] -= .2
+            return {'ok': True, 'reason': 'target_reached', 'elapsed_s': .5}
+        def forward(*args, **kwargs):
+            position['x'] += .05 * math.cos(position['yaw'])
+            position['y'] += .05 * math.sin(position['yaw'])
+            return {'ok': True, 'reason': 'window_complete', 'elapsed_s': .5}
+        with patch.object(bridge, 'snapshot', side_effect=status), \
+                patch.object(bridge, 'choose_explore_action', side_effect=choices), \
+                patch.object(bridge, 'pose_copy', side_effect=lambda: dict(position)), \
+                patch.object(bridge, 'guarded_slam_turn', side_effect=turn), \
+                patch.object(bridge, 'apply_navigation_course', return_value=('forward', True)), \
+                patch.object(bridge, 'choose_fluent_steering', return_value='forward'), \
+                patch.object(bridge, 'supervise_lidar_forward', side_effect=forward), \
+                patch.object(bridge, 'stop_burst'):
+            result = bridge.lidar_walk(max_duration=30, save=False)
+        self.assertEqual(result['reason'], 'fixture_done')
+        self.assertEqual([x['action'] for x in result['trace']],
+                         ['turnright'] * 3 + ['forward'] + ['turnright'] * 3 + ['stop'])
+        self.assertNotEqual(result['reason'], 'escape_attempt_limit')
+
+    def test_committed_pivot_does_not_flip_or_back_up_mid_turn(self):
+        scene = {'front': .742, 'front_left': .514, 'front_right': .715,
+                 'left': .537, 'right': 1.177, 'rear': 1.65}
+        status = {'scan_seen': True, 'scan_age_s': .01, 'sectors': scene,
+                  'moving': False, 'pose': {'yaw': 0.},
+                  'slam': {'usable': True, 'pose_valid': True}}
+        choices = [('turnright', .3, 'early_diagonal_avoidance_right'),
+                   ('back', .5, 'open_rear_backup_before_pivot'),
+                   ('stop', 0., 'fixture_done')]
+        with patch.object(bridge, 'snapshot', return_value=status), \
+                patch.object(bridge, 'choose_explore_action', side_effect=choices), \
+                patch.object(bridge, 'guarded_slam_turn', return_value={
+                    'ok': True, 'reason': 'target_reached', 'elapsed_s': .5}) as turn, \
+                patch.object(bridge, 'continuous_reverse_escape') as reverse, \
+                patch.object(bridge, 'stop_burst'):
+            result = bridge.lidar_walk(max_duration=10, save=False)
+        self.assertEqual(result['reason'], 'fixture_done')
+        self.assertEqual([x['action'] for x in result['trace']],
+                         ['turnright', 'turnright', 'stop'])
+        self.assertEqual([c.kwargs['turn'] for c in turn.call_args_list],
+                         ['right', 'right'])
+        reverse.assert_not_called()
 
     def test_every_required_sector_fails_closed_when_missing_or_invalid(self):
         clear = {
@@ -228,7 +398,7 @@ class CollisionSafetyTests(unittest.TestCase):
     def test_sweep_clear_in_former_turn_deadband_can_start_turn(self):
         marginal = {
             "front": 0.43, "front_left": 0.65, "front_right": 0.46,
-            "left": 0.58, "right": 0.43, "rear": 1.0,
+            "left": 0.58, "right": 0.43, "rear": 0.8,
         }
         self.assertEqual(bridge.TURN_START_CLEARANCE_M, bridge.TURN_SWEEP_M)
         action, _, reason = bridge.choose_explore_action(marginal)
@@ -242,7 +412,7 @@ class CollisionSafetyTests(unittest.TestCase):
 
     def test_front_breach_in_former_start_margin_band_turns(self):
         marginal = {"front": 0.44, "front_left": 0.48, "front_right": 0.49,
-                    "left": 0.58, "right": 0.47, "rear": 1.0}
+                    "left": 0.58, "right": 0.47, "rear": 0.8}
         self.assertEqual(bridge.choose_explore_action(marginal)[0], "turnleft")
 
     def test_exact_sweep_floor_can_start_turn_but_below_floor_backs_off(self):
@@ -255,7 +425,7 @@ class CollisionSafetyTests(unittest.TestCase):
     def test_front_breach_prefers_guarded_turn_when_full_start_margin_exists(self):
         recoverable = {
             "front": 0.37, "front_left": 0.54, "front_right": 0.51,
-            "left": 0.62, "right": 0.55, "rear": 1.0,
+            "left": 0.62, "right": 0.55, "rear": 0.8,
         }
         action, _, reason = bridge.choose_explore_action(recoverable)
         self.assertEqual(action, "turnleft")
@@ -287,14 +457,14 @@ class CollisionSafetyTests(unittest.TestCase):
         self.assertTrue(bridge.turn_window_stalled(0.75, math.radians(4.0)))
         self.assertFalse(bridge.turn_window_stalled(0.75, math.radians(12.0)))
 
-    def test_local_exploration_alternates_ineffective_measured_yaw_turn(self):
+    def test_local_exploration_keeps_one_direction_without_front_range_gain(self):
         state = {
             "scan_seen": True,
             "scan_age_s": 0.01,
             "moving": False,
             "sectors": {
                 "front": 0.43, "front_left": 0.65, "front_right": 0.46,
-                "left": 0.58, "right": 0.50, "rear": 1.0,
+                "left": 0.58, "right": 0.50, "rear": 0.7,
             },
             "pose": {"yaw": 0.0},
             "slam": {"usable": True, "pose_valid": True},
@@ -305,10 +475,10 @@ class CollisionSafetyTests(unittest.TestCase):
                 patch.object(bridge, "motor_send") as motor, \
                 patch.object(bridge, "stop_burst"):
             result = bridge.lidar_walk(max_duration=1.2, save=False)
-        self.assertEqual(result["reason"], "escape_attempt_limit")
-        self.assertEqual(turn.call_count, 4)
+        self.assertEqual(result["reason"], "repeated_escape_action_stop")
+        self.assertEqual(turn.call_count, 3)
         turns = [call.kwargs["turn"] for call in turn.call_args_list]
-        self.assertEqual(turns, ["left", "right", "left", "right"])
+        self.assertEqual(turns, ["left", "left", "left"])
         for call in turn.call_args_list:
             kwargs = call.kwargs
             self.assertEqual((kwargs["degrees"], kwargs["step"]), (20.0, 30))
@@ -316,7 +486,7 @@ class CollisionSafetyTests(unittest.TestCase):
             self.assertLessEqual(kwargs["max_duration"], 1.2)
         motor.assert_not_called()
 
-    def test_failed_turn_stops_then_reassesses_opposite_and_walks_forward(self):
+    def test_wrong_direction_turn_stops_instead_of_alternating(self):
         sectors = {"front": .43, "front_left": .60, "front_right": .55,
                    "left": .65, "right": .60, "rear": .80}
         def status():
@@ -348,16 +518,14 @@ class CollisionSafetyTests(unittest.TestCase):
                 patch.object(bridge, "stop_burst") as stop, \
                 patch.object(bridge.time, "sleep", return_value=None):
             result = bridge.lidar_walk(max_duration=5, save=False)
-        self.assertEqual(result["reason"], "test_done")
-        self.assertEqual([c.kwargs["turn"] for c in turn.call_args_list], ["left", "right"])
-        self.assertEqual([x["action"] for x in result["trace"]],
-                         ["turnleft", "stop_reassess", "turnright", "forward", "stop"])
-        self.assertEqual(result["trace"][1]["consecutive_turn_recoveries"], 1)
+        self.assertEqual(result["reason"], "wrong_direction:-16.0deg")
+        self.assertEqual([c.kwargs["turn"] for c in turn.call_args_list], ["left"])
+        self.assertEqual([x["action"] for x in result["trace"]], ["turnleft"])
         self.assertGreaterEqual(stop.call_count, 1)
 
     def test_curve_continuation_does_not_override_guarded_turn(self):
         clear = {"front": 0.8, "front_left": 0.7, "front_right": 0.7,
-                 "left": 0.7, "right": 0.8, "rear": 0.9}
+                 "left": 0.7, "right": 0.8, "rear": 0.8}
         self.assertTrue(bridge.can_continue_in_gait_curve("forward", "curveright", clear))
         near = dict(clear, front=0.374, front_right=0.5)
         action, _, _ = bridge.choose_explore_action(near)
@@ -670,6 +838,7 @@ class CollisionSafetyTests(unittest.TestCase):
                         patch.object(bridge, "supervise_lidar_forward", return_value={
                             "ok": True, "reason": "window_complete", "elapsed_s": .5}), \
                         patch.object(bridge, "pose_copy", return_value={"yaw": 0.0}), \
+                        patch.object(bridge, "clean_forward_progress", return_value=True), \
                         patch.object(bridge, "stop_burst"), patch.object(bridge.time, "sleep"):
                     result = bridge.lidar_walk(max_duration=5, save=False)
                 handoffs = [x["consecutive_handoffs"] for x in result["trace"]
