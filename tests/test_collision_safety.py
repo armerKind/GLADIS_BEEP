@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,58 @@ class CollisionSafetyTests(unittest.TestCase):
 
     def tearDown(self):
         bridge._reset_motion_state_for_tests()
+
+    def test_guarded_turn_uses_a_primitive_timeout_reason(self):
+        now = [0.0]
+        clock = SimpleNamespace(time=lambda: 10_000.0 + now[0], monotonic=lambda: now[0],
+                                sleep=lambda delay: now.__setitem__(0, now[0] + delay))
+        status = {"scan_seen": True, "scan_age_s": 0.01,
+                  "sectors": dict.fromkeys(("front", "front_left", "front_right", "left", "right", "rear"), 1.0),
+                  "pose": {"yaw": 0.0}, "slam": {"usable": True, "pose_valid": True}}
+        # A slow mocked vendor dispatch consumes the primitive budget. The
+        # production turn and settling logic still run; no motor I/O occurs.
+        with patch.object(bridge, "time", clock), \
+                patch.object(bridge, "snapshot", return_value=status), \
+                patch.object(bridge, "motor_send", side_effect=lambda *a, **k: clock.sleep(1.0)), \
+                patch.object(bridge, "stop_burst"):
+            turn = bridge.guarded_slam_turn(degrees=20, max_duration=1.0)
+        self.assertFalse(turn["ok"])
+        self.assertEqual(turn["reason"], "turn_timeout")
+
+    def test_outer_deadline_uses_monotonic_time_and_does_not_eat_a_guard_trip(self):
+        sectors = dict.fromkeys(("front", "front_left", "front_right", "left", "right", "rear"), 2.0)
+        status = {"scan_seen": True, "scan_age_s": 0.01, "sectors": sectors,
+                  "pose": {"yaw": 0.0}, "moving": False}
+        for trip in (False, True):
+            with self.subTest(guard_trip=trip):
+                now = [0.0]
+                clock = SimpleNamespace(time=lambda: 10_000.0 - now[0], monotonic=lambda: now[0],
+                                        sleep=lambda delay: now.__setitem__(0, now[0] + delay))
+
+                def last_window(*_):
+                    # The last in-flight guard decides exactly at the outer deadline.
+                    # A second call would expose reliance on the regressing wall clock.
+                    if now[0] >= 5.0:
+                        raise AssertionError("walk attempted another window after its deadline")
+                    now[0] = 5.0
+                    return {"ok": not trip, "elapsed_s": 0.5,
+                            "reason": "obstacle_during_lidar_walk" if trip else "window_complete"}
+
+                with patch.object(bridge, "time", clock), \
+                        patch.object(bridge, "snapshot", return_value=status), \
+                        patch.object(bridge, "pose_copy", return_value=status["pose"]), \
+                        patch.object(bridge, "apply_navigation_course", return_value=("forward", True)), \
+                        patch.object(bridge, "supervise_lidar_forward", side_effect=last_window), \
+                        patch.object(bridge, "stop_burst", return_value=None):
+                    walk = bridge.lidar_walk(max_duration=5, save=False)
+                self.assertEqual(walk["ok"], not trip)
+                self.assertGreaterEqual(walk["elapsed_s"], 5.0)
+                if trip:
+                    self.assertEqual(walk["cause"], "primitive_failed")
+                    self.assertEqual(walk["primitive_reason"], "obstacle_during_lidar_walk")
+                else:
+                    self.assertEqual(walk["cause"], "deadline_reached")
+                    self.assertEqual(walk["reason"], "max_duration")
 
     def test_room_scale_defaults_and_backpack_pose_are_not_boxed_in(self):
         self.assertEqual((bridge.HARD_CLEARANCE_M, bridge.FOOTPRINT_SIDE_M,

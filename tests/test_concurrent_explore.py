@@ -9,10 +9,13 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from beep_bridge import beep_bridge as controller
 from scripts.run_beep_explore import main, run
 
 
@@ -20,7 +23,7 @@ class FakeBridge:
     def __init__(self, *, ready=True):
         self.ready = ready
         self.calls = []
-        self.active = None
+        self.active: dict[str, Any] | None = None
         self.lease = None
 
     def mission(self):
@@ -38,7 +41,8 @@ class FakeBridge:
             return {"accepted": True, "mission": dict(self.active)}
         if path == "/mission/cancel":
             if self.active and body == {"mission_id": self.active["id"], "lease_id": self.lease}:
-                self.active["state"] = "cancelled"
+                self.active.update(state="cancelled", cause="operator_cancel", stop_confirmed=True,
+                                   release_id="release-exact")
                 self.lease = None
                 return {"ok": True, "cancelled": True}
         raise AssertionError((path, body))
@@ -51,6 +55,99 @@ def options():
 
 
 class ConcurrentExploreTests(unittest.TestCase):
+    def test_worker_and_cli_distinguish_turn_timeout_deadline_and_unverified_stop(self):
+        class WorkerAdapter:
+            @staticmethod
+            def mission():
+                return controller.mission_readback_with_preflight()
+
+            @staticmethod
+            def _json(path, body):
+                if path == "/mission/start":
+                    return controller.start_autonomous_mission(**body)
+                raise AssertionError(f"unexpected bridge write {path}")
+
+        for scenario, expected, code in (("turn_timeout", "primitive_failed", 1),
+                                         ("guard_at_deadline", "primitive_failed", 1),
+                                         ("deadline", "deadline_reached", 0),
+                                         ("stop_io", "stop_io_failed", 1)):
+            with self.subTest(scenario=scenario):
+                controller._reset_motion_state_for_tests()
+                controller._reset_mission_state_for_tests()
+                t = [0.0]
+                clock = SimpleNamespace(monotonic=lambda: t[0], time=lambda: 10000.0 + t[0],
+                                        sleep=lambda delay: t.__setitem__(0, t[0] + delay))
+                clear: dict[str, float] = dict.fromkeys(
+                    ("front", "front_left", "front_right", "left", "right", "rear"), 2.0)
+                # Gradual loss of clearance, not a separate dynamic-obstacle yield.
+                if scenario == "turn_timeout":
+                    clear.update(front=0.65, front_left=0.70, front_right=0.70)
+                turn_now = {**clear, "front": 0.43, "front_left": 0.65, "front_right": 0.46}
+                turn_at = 22.7  # Reconstruct a nested timeout around 26 s including settling.
+
+                def status():
+                    return {**controller.state, "robot_monotonic_s": t[0], "scan_seen": True, "scan_age_s": 0.01,
+                            "sectors": turn_now if scenario == "turn_timeout" and t[0] >= turn_at else clear,
+                            "pose": {"yaw": 0.0}, "slam": {"usable": True, "pose_valid": True,
+                                "pose_age_s": 0.01, "map_age_s": 0.01, "known_cells": 100}}
+
+                def forward(_duration):
+                    t[0] = turn_at if scenario == "turn_timeout" else 300.0
+                    if scenario == "guard_at_deadline":
+                        return {"ok": False, "reason": "obstacle_during_lidar_walk", "elapsed_s": 0.5}
+                    return {"ok": True, "reason": "window_complete", "elapsed_s": 0.5}
+
+                def motor(action, **_):
+                    if action == "turnleft":
+                        t[0] += 2.5  # Delayed dispatch, then unachieved turn target.
+
+                def child(*_, **__):
+                    # The tests falsify the real worker and the CLI independently;
+                    # there is no fabricated final bridge payload here.
+                    mission = controller._active_mission or controller._latest_mission
+                    mission["thread"].join(3)
+                    self.assertFalse(mission["thread"].is_alive())
+                    return subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+
+                args = options()
+                args.duration = 300
+                args.no_cloud_vision = True
+                output = io.StringIO()
+                with (patch.object(controller, "time", clock),
+                      patch.dict(controller.state, {"moving": False}),
+                      patch.object(controller, "snapshot", side_effect=status),
+                      patch.object(controller, "pose_copy", return_value={"yaw": 0.0}),
+                      patch.object(controller, "motion_lease_watchdog"),
+                      patch.object(controller, "motor_send", side_effect=motor),
+                      patch.object(controller, "supervise_lidar_forward", side_effect=forward),
+                      patch.object(controller, "stop_burst", return_value=None, side_effect=(
+                          [None, "vendor STOP ACK missing"] if scenario == "stop_io" else None)),
+                      patch("scripts.run_beep_explore.parse_args", return_value=args),
+                      patch("scripts.run_beep_explore.BridgeBodyAdapter", return_value=WorkerAdapter()),
+                      patch("scripts.run_beep_explore.subprocess.run", side_effect=child),
+                      redirect_stdout(output)):
+                    exit_code = main()
+                terminal = controller._latest_mission
+                result = json.loads(output.getvalue())
+                self.assertEqual(terminal["state"], "completed" if code == 0 else "failed")
+                self.assertEqual(terminal["cause"], expected)
+                self.assertEqual(terminal["stop_confirmed"], scenario != "stop_io")
+                self.assertEqual(result["cause"], expected)
+                self.assertEqual(result["requested_s"], 300)
+                self.assertEqual(result["motion_outcome"], "completed" if code == 0 else "failed")
+                self.assertEqual(result["deadline_verified"], code == 0)
+                self.assertEqual(exit_code, code)
+                if scenario == "turn_timeout":
+                    self.assertEqual(terminal["result"]["reason"], "turn_timeout")
+                    self.assertEqual(result["primitive"], "guarded_slam_turn")
+                    self.assertEqual(result["primitive_reason"], "turn_timeout")
+                    self.assertGreaterEqual(result["elapsed_s"], 26.0)
+                    self.assertLess(result["elapsed_s"], 27.0)
+                elif scenario == "guard_at_deadline":
+                    self.assertEqual(result["primitive_reason"], "obstacle_during_lidar_walk")
+                    self.assertGreaterEqual(result["elapsed_s"], 300.0)
+                self.assertEqual(result["original_lease_released"], True)
+
     def test_real_child_and_http_bridge_keep_mission_running_during_perception(self):
         state = {"mission": None, "lease": None, "starts": 0, "cancels": 0,
                  "captured_while_running": 0}
@@ -94,7 +191,8 @@ class ConcurrentExploreTests(unittest.TestCase):
                         self.send_error(409)
                         return
                     state["cancels"] += 1
-                    state["mission"]["state"] = "cancelled"
+                    state["mission"].update(state="cancelled", cause="operator_cancel", stop_confirmed=True,
+                                            release_id="release-http")
                     state["lease"] = None
                     payload = {"ok": True, "cancelled": True}
                 else:
@@ -149,6 +247,7 @@ class ConcurrentExploreTests(unittest.TestCase):
             self.assertIn("run_moving_eyes.py", command[1])
             self.assertLessEqual(kwargs["timeout"], 25)
             time.sleep(0.25)  # Simulated slow model; onboard owner keeps its gait.
+            assert bridge.active is not None
             self.assertEqual(bridge.active["state"], "running")
             self.assertEqual(bridge.lease, "lease-exact")
             self.assertEqual([path for path, _ in bridge.calls], ["/mission/start"])
@@ -193,7 +292,8 @@ class ConcurrentExploreTests(unittest.TestCase):
             self.assertIn('--no-cloud-vision', command)
             self.assertEqual(kwargs['timeout'], 300 + args.timeout + 15)
             assert bridge.active is not None
-            bridge.active['state'] = 'completed'
+            bridge.active.update(state='completed', cause='deadline_reached', deadline_reached=True,
+                                 requested_s=300, elapsed_s=300.0, stop_confirmed=True, release_id='release-exact')
             bridge.lease = None
             return subprocess.CompletedProcess(command, 0, stdout='{}', stderr='')
         result = run(args, adapter=bridge, runner=child)
@@ -237,8 +337,9 @@ class ConcurrentExploreTests(unittest.TestCase):
               redirect_stdout(output)):
             exit_code = main()
         result = json.loads(output.getvalue())
-        self.assertEqual(exit_code, 0)
+        self.assertEqual(exit_code, 1)  # Clean early teardown is not a timed pass.
         self.assertEqual(result['motion_outcome'], 'intentional_cleanup')
+        self.assertFalse(result['deadline_verified'])
         self.assertTrue(result['cleanup_requested'])
         self.assertTrue(result['cleanup_acknowledged'])
 
@@ -247,6 +348,8 @@ class ConcurrentExploreTests(unittest.TestCase):
             def _json(self, path, body):
                 reply = super()._json(path, body)
                 if path == '/mission/cancel':
+                    assert self.active is not None
+                    self.active.update(cause='stop_io_failed', stop_confirmed=False)
                     return {'ok': False, 'cancelled': True, 'error': 'vendor stop I/O failed'}
                 return reply
         bridge = FailedStopBridge()
@@ -268,6 +371,42 @@ class ConcurrentExploreTests(unittest.TestCase):
         self.assertEqual(result['motion_reason'], 'vendor stop I/O failed')
         self.assertNotEqual(result['motion_outcome'], 'intentional_cleanup')
 
+    def test_lost_cancel_reply_is_not_replayed_or_mistaken_for_a_pass(self):
+        class LostReplyBridge(FakeBridge):
+            def _json(self, path, body):
+                reply = super()._json(path, body)
+                if path == '/mission/cancel':
+                    raise TimeoutError('response lost after stop')
+                return reply
+
+        bridge = LostReplyBridge()
+        report = run(options(), adapter=bridge, runner=Mock(return_value=
+            subprocess.CompletedProcess([], 0, stdout='{}', stderr='')))
+        self.assertEqual([path for path, _ in bridge.calls], ['/mission/start', '/mission/cancel'])
+        self.assertFalse(report['cleanup_acknowledged'])
+        self.assertTrue(report['original_lease_released'])
+        self.assertTrue(report['stop_confirmed'])  # Independently proven by the final readback.
+        self.assertEqual(report['cause'], 'operator_cancel')
+        self.assertFalse(report['deadline_verified'])
+
+    def test_legacy_completed_label_without_deadline_attestation_fails_closed(self):
+        bridge = FakeBridge()
+
+        def child(*_, **__):
+            assert bridge.active is not None
+            bridge.active.update(state='completed', elapsed_s=26.47, release_id='release-exact',
+                                 result={'ok': True, 'reason': 'max_duration'})
+            bridge.lease = None
+            return subprocess.CompletedProcess([], 0, stdout='{}', stderr='')
+
+        args = options()
+        args.duration = 300
+        report = run(args, adapter=bridge, runner=child)
+        self.assertEqual(report['final_mission_state'], 'completed')  # Legacy readback, not our verdict.
+        self.assertEqual(report['cause'], 'deadline_unverified')
+        self.assertEqual(report['elapsed_s'], 26.47)
+        self.assertFalse(report['deadline_verified'])
+
     def test_model_failure_still_cancels_exact_mission(self):
         bridge = FakeBridge()
         with self.assertRaisesRegex(RuntimeError, "model failed"):
@@ -288,9 +427,12 @@ class ConcurrentExploreTests(unittest.TestCase):
             bridge.active = {"id": "replacement", "lease_id": "lease-new", "state": "running"}
             bridge.lease = "lease-new"
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        run(options(), adapter=bridge, runner=replaced)
+        report = run(options(), adapter=bridge, runner=replaced)
         self.assertEqual([path for path, _ in bridge.calls], ["/mission/start"])
         self.assertEqual(bridge.lease, "lease-new")
+        self.assertEqual(report["cause"], "owner_replaced")
+        self.assertFalse(report["original_lease_released"])
+        self.assertFalse(report["stop_confirmed"])
 
     def test_terminal_mission_waits_for_lease_release_without_cancel(self):
         class FinishingBridge(FakeBridge):
@@ -304,7 +446,8 @@ class ConcurrentExploreTests(unittest.TestCase):
         bridge = FinishingBridge()
         def finishes(*_, **__):
             assert bridge.active is not None
-            bridge.active["state"] = "completed"
+            bridge.active.update(state="completed", release_id="release-exact", stop_confirmed=True,
+                                 cause="deadline_reached", deadline_reached=True, requested_s=5, elapsed_s=5.0)
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
         result = run(options(), adapter=bridge, runner=finishes)
         self.assertEqual(result["final_mission_state"], "completed")

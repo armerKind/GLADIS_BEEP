@@ -297,6 +297,8 @@ class MotionLease:
         self.source = str(source)
         self.deadline = float(deadline)
         self.cancel_event = threading.Event()
+        self.deadline_expired = False
+        self.stop_source = None
         self.ended_event = threading.Event()
         self.started_at = time.monotonic()
         self.ended_at = None
@@ -317,6 +319,7 @@ def motion_lease_watchdog(lease):
         # Latch the immutable per-run token before any ownership/state lock or
         # stop I/O. A blocked transport must not delay deadline cancellation.
         # Setting an obsolete token cannot cancel a replacement lease.
+        lease.deadline_expired = True
         lease.cancel_event.set()
         with motion_owner_lock:
             if _active_motion_lease is not lease or lease.ended_event.is_set():
@@ -370,7 +373,8 @@ def end_motion(lease):
     lease.ended_at = time.monotonic()
     lease.ended_event.set()
     with motion_owner_lock:
-        if _active_motion_lease is lease:
+        released = _active_motion_lease is lease
+        if released:
             _active_motion_lease = None
     if getattr(motion_context, "lease", None) is lease:
         del motion_context.lease
@@ -380,6 +384,7 @@ def end_motion(lease):
             state["motion_lease_source"] = None
     remember("motion_lease_ended", source=lease.source, lease_id=lease.lease_id,
              cancelled=lease.cancel_event.is_set(), elapsed_s=round(lease.ended_at - lease.started_at, 3))
+    return released
 
 
 def run_owned_motion(source, callback, max_duration=600.0):
@@ -439,6 +444,7 @@ def motion_is_cancelled():
     if lease is None:
         return bool(state.get("motion_cancelled"))
     if time.monotonic() >= lease.deadline and not lease.cancel_event.is_set():
+        lease.deadline_expired = True
         lease.cancel_event.set()
         with state_lock:
             state["motion_cancelled"] = True
@@ -1136,6 +1142,8 @@ def request_stop(source="api", n=3):
         _idle_gesture_preflight = None
         lease = _active_motion_lease
         if lease is not None:
+            if lease.stop_source is None:
+                lease.stop_source = source
             lease.cancel_event.set()
     try:
         with state_lock:
@@ -2136,7 +2144,7 @@ def turn_failure_reassessment(action, turn_result, status):
     ordinary gait slip. The caller owns the consecutive-recovery budget.
     """
     reason = str(turn_result.get("reason", ""))
-    recoverable = (reason == "max_duration" or reason == "turn_no_progress" or
+    recoverable = (reason in ("max_duration", "turn_timeout", "turn_no_progress") or
                    reason.startswith(("wrong_direction:", "turn_no_progress_in_window:",
                                       "settled_turn_below_minimum:")))
     if not recoverable or action not in ("turnleft", "turnright"):
@@ -2536,7 +2544,8 @@ def continuous_reverse_escape(baseline_sectors, baseline_pose):
                               reason="reverse_clearance_gain_not_reached")
     except Exception as exc:
         error = repr(exc)
-        supervised = {"ok": False, "reason": "reverse_exception", "error": error}
+        supervised = {"ok": False, "error": error, "reason": (
+            "app_packet_collision_veto" if isinstance(exc, AppPacketCollisionVeto) else "reverse_exception")}
         with state_lock:
             state["last_error"] = error
     finally:
@@ -2609,6 +2618,41 @@ def clean_forward_progress(before_pose, after_pose, supervised):
             abs(norm_angle(final_yaw - yaw)) <= math.radians(15))
 
 
+def navigation_failure(primitive, reason):
+    if primitive == "guarded_slam_turn" and reason == "max_duration":
+        reason = "turn_timeout"  # Never promote a legacy primitive timeout.
+    cause = {"app_packet_collision_veto": "clearance_veto",
+             "motion_cancelled": "motion_cancelled"}.get(reason, "primitive_failed")
+    return cause, primitive, reason
+
+
+def navigation_terminal(reason, failure, decided_at, started_at, deadline):
+    elapsed = decided_at - started_at
+    coverage_reasons = ("coverage_plateau", "coverage_complete_or_no_reachable_frontiers")
+    if failure is not None and (reason == "max_duration" or
+                                (failure[0] == "clearance_veto" and reason in coverage_reasons)):
+        reason = failure[2]
+    reached = reason == "max_duration" and decided_at >= deadline
+    if reason == "max_duration" and not reached:
+        reason = "deadline_unverified"
+    coverage_done = reason in coverage_reasons
+    if reached:
+        cause = "deadline_reached"
+    elif reason == "dry_run_plan_ready":
+        cause = "dry_run_plan_ready"
+    elif coverage_done:
+        cause = "coverage_complete"
+    elif failure is not None:
+        cause = failure[0]
+    else:
+        cause = "motion_cancelled" if reason == "motion_cancelled" else "navigation_failed"
+    return {"ok": reached or coverage_done or reason == "dry_run_plan_ready",
+            "reason": reason, "elapsed_s": round(elapsed, 2),
+            "deadline_reached": reached, "cause": cause,
+            "primitive": None if failure is None else failure[1],
+            "primitive_reason": None if failure is None else failure[2]}
+
+
 def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=60.0,
                coverage_window=45.0, min_growth_cells=150):
     """Fluent local walk, optionally stopped by guarded-SLAM coverage plateau."""
@@ -2618,8 +2662,11 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
     coverage_window = min(max(float(coverage_window), 10.0), 180.0)
     min_growth_cells = max(1, int(min_growth_cells))
     started = time.time()
+    started_mono = time.monotonic()
+    deadline = started_mono + max_duration
     trace = []
     reason = "max_duration"
+    failure = None
     current_action = None
     last_escape_action = None
     consecutive_escape_actions = 0
@@ -2642,7 +2689,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
             initial = snapshot()
             if not scan_ok(initial):
                 reason = "scan_stale_or_missing_before_start"
-            while reason == "max_duration" and time.time() - started < max_duration:
+            while reason == "max_duration" and time.monotonic() < deadline:
                 if motion_is_cancelled():
                     reason = "motion_cancelled"
                     break
@@ -2662,11 +2709,11 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     if initial_known_cells is None:
                         initial_known_cells = known_cells
                     final_known_cells = known_cells
-                    now = time.time()
+                    now = time.monotonic()
                     coverage_samples.append((now, known_cells))
                     while coverage_samples and coverage_samples[0][0] < now - coverage_window:
                         coverage_samples.popleft()
-                    if (now - started >= min_duration and
+                    if (now < deadline and now - started_mono >= min_duration and
                             coverage_has_plateaued(coverage_samples, now, coverage_window, min_growth_cells)):
                         reason = "coverage_plateau"
                         break
@@ -2677,8 +2724,8 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     stop_burst(2)
                     current_action = None
                     last_forward_sectors = None
-                    yield_deadline = time.monotonic() + min(
-                        2.5, max(0.0, max_duration - (time.time() - started)))
+                    failure = failure or navigation_failure("forward", "sudden_forward_blockage")
+                    yield_deadline = min(time.monotonic() + 2.5, deadline)
                     while time.monotonic() < yield_deadline:
                         if motion_is_cancelled():
                             reason = "motion_cancelled"
@@ -2698,12 +2745,18 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                                   "sectors": sec})
                     if reason != "max_duration":
                         break
-                    if time.time() - started >= max_duration:
+                    if time.monotonic() >= deadline:
                         break
                 action, duration, why = choose_explore_action(sec)
                 if backup_attempted and action == "back" and why == "open_rear_backup_before_pivot":
                     action, duration, why = choose_explore_action(sec, allow_open_rear_backup=False)
-                remaining = max_duration - (time.time() - started)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and action != "stop":
+                    values = validated_sector_values(sec)
+                    if (current_action is not None and
+                            (values is None or not motion_clearance_ok(current_action, values))):
+                        failure = failure or navigation_failure(current_action, "clearance_at_deadline")
+                    break
                 if (forced_turn_action and scan_ok(st) and slam_ok(st) and
                         validated_sector_values(sec) is not None and
                         min(sec.values()) >= TURN_START_CLEARANCE_M and
@@ -2749,6 +2802,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     try:
                         current_action, gait_started = apply_navigation_course(current_action, desired_action)
                     except AppPacketCollisionVeto as veto:
+                        failure = navigation_failure("app_transaction", "app_packet_collision_veto")
                         stop_burst(2)
                         current_action = None
                         packet_veto_retries += 1
@@ -2777,6 +2831,9 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                                   "why": why, "sectors": sec})
                     last_forward_sectors = sec
                     if not supervised["ok"]:
+                        # Keep a guard trip attributable until a later window succeeds.
+                        if supervised["reason"] != "motion_cancelled" or failure is None:
+                            failure = navigation_failure(current_action, supervised["reason"])
                         stop_burst(2)
                         current_action = None
                         if supervised["reason"] in ("obstacle_during_lidar_walk", "fluent_curve_envelope_breach"):
@@ -2786,6 +2843,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                             continue
                         reason = str(supervised["reason"])
                         break
+                    failure = None
                     packet_veto_retries = 0
                     if clean_forward_progress(before_forward_pose, pose_copy(), supervised):
                         last_escape_action = None
@@ -2816,7 +2874,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 before_pose = pose_copy()
                 if action in ("turnleft", "turnright"):
                     if remaining < 1.0:
-                        reason = "max_duration"
+                        reason = "insufficient_turn_budget"
                         break
                     if slam_ok(snapshot()):
                         supervised = guarded_slam_turn(
@@ -2859,6 +2917,10 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     # gain must not be repeated into the same pocket.
                     backup_attempted = True
                 if not supervised["ok"]:
+                    primitive = ("guarded_slam_turn" if action in ("turnleft", "turnright")
+                                 else "continuous_reverse_escape" if action in ("back", "backward") else action)
+                    if supervised["reason"] != "motion_cancelled" or failure is None:
+                        failure = navigation_failure(primitive, supervised["reason"])
                     if action in ("turnleft", "turnright"):
                         # A weak or wrong-way yaw does not justify an opposite
                         # turn. Keep the commitment bounded and fail closed.
@@ -2871,8 +2933,9 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                                           "next_turn": forced_turn_action,
                                           "consecutive_handoffs": consecutive_backoff_turn_handoffs})
                             continue
-                    reason = str(supervised["reason"])
+                    reason = failure[2]
                     break
+                failure = None
                 if action in ("turnleft", "turnright"):
                     if before_pose and after_pose and before_pose.get("yaw") is not None and after_pose.get("yaw") is not None:
                         pivot_degrees += abs(math.degrees(norm_angle(
@@ -2887,19 +2950,21 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 if not progress:
                     reason = "escape_no_progress"
                     break
+        except AppPacketCollisionVeto:
+            reason = "app_packet_collision_veto"
+            failure = navigation_failure("app_transaction", reason)
         except Exception as exc:
             reason = "exception:" + repr(exc)
             with state_lock:
                 state["last_error"] = repr(exc)
         finally:
+            decided_at = time.monotonic()
             stop_burst(3)
             active_explore = None
     result = {
-        "ok": reason in ("max_duration", "coverage_plateau"),
+        **navigation_terminal(reason, failure, decided_at, started_mono, deadline),
         "mode": "coverage_explore" if coverage_goal else "lidar_walk",
         "localization": "guarded_slam_coverage_with_local_lidar_motion" if coverage_goal else "local_lidar_reactive_no_global_slam",
-        "reason": reason,
-        "elapsed_s": round(time.time() - started, 2),
         "trace": trace,
         "coverage": {
             "initial_known_cells": initial_known_cells,
@@ -2911,7 +2976,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
         "status": snapshot(),
     }
     last_run = result
-    remember("lidar_walk_done", reason=reason, elapsed_s=result["elapsed_s"])
+    remember("lidar_walk_done", reason=result["reason"], elapsed_s=result["elapsed_s"])
     return result
 
 
@@ -2933,16 +2998,20 @@ def mission_snapshot():
         mission = _active_mission or _latest_mission
         if mission is None:
             return None
-        value = {key: item for key, item in mission.items() if key not in ("thread", "lease", "bias")}
+        value = {key: item for key, item in mission.items()
+                 if key not in ("thread", "lease", "bias", "_started_monotonic")}
+        started_mono = mission.get("_started_monotonic")
         # Backwards-compatible readback: no semantic execution path exists.
         value["semantic_execution_enabled"] = False
         value["motor_authority"] = False
         value["bias"] = _unexpired_mission_bias(mission) if mission is _active_mission else None
-    now = time.time()
-    started_at = value.get("started_at")
-    finished_at = value.get("finished_at")
-    value["elapsed_s"] = None if started_at is None else round((finished_at or now) - float(started_at), 2)
-    value["remaining_s"] = None if started_at is None or finished_at is not None else round(max(0.0, float(value["duration_s"]) - (now - float(started_at))), 2)
+    if value.get("finished_at") is None and started_mono is not None:
+        elapsed = time.monotonic() - started_mono
+        value["elapsed_s"] = round(elapsed, 2)
+        value["remaining_s"] = round(max(0.0, value["duration_s"] - elapsed), 2)
+    else:
+        value.setdefault("elapsed_s", None)
+        value["remaining_s"] = None
     with state_lock:
         value["motion"] = {
             "moving": bool(state.get("moving")),
@@ -3006,9 +3075,11 @@ def set_mission_bias(body):
 def _autonomous_mission_worker(mission, lease, options):
     global _active_mission, _latest_mission
     motion_context.lease = lease
+    started_mono = time.monotonic()
     with mission_lock:
         mission["state"] = "running"
         mission["started_at"] = time.time()
+        mission["_started_monotonic"] = started_mono
     remember("autonomous_mission_started", mission_id=mission["id"], mode=mission["mode"], lease_id=lease.lease_id)
     result = None
     error = None
@@ -3030,30 +3101,57 @@ def _autonomous_mission_worker(mission, lease, options):
         error = repr(exc)
         remember("autonomous_mission_exception", mission_id=mission["id"], error=error)
     finally:
+        elapsed = time.monotonic() - started_mono
         try:
-            stop_burst(3)
+            stop_error = stop_burst(3)
         except Exception as exc:
-            error = error or ("final_stop_failed:" + repr(exc))
-        end_motion(lease)
-        if getattr(motion_context, "lease", None) is lease:
-            del motion_context.lease
+            stop_error = repr(exc)
+        with state_lock:
+            stopped = state["moving"] is False
+        released = end_motion(lease)
+        stop_confirmed = released and stopped and stop_error is None
+        if not stop_confirmed and stop_error is None:
+            stop_error = "stop_or_release_unverified"
+        outcome = result or {}
+        cause = outcome.get("cause") or "navigation_failed"
+        requested = mission["duration_s"]
+        deadline_reached = (cause == "deadline_reached" and outcome.get("deadline_reached") is True
+                            and elapsed >= requested and outcome.get("elapsed_s", -1) >= requested)
+        terminal_state = "failed"
+        if not released:
+            cause = "owner_replaced"
+        elif cause in ("clearance_veto", "primitive_failed"):
+            # A local terminal safety/primitive result survives a racing cancel.
+            # A stop failure is still visible independently in stop_confirmed/error.
+            pass
+        elif not stop_confirmed:
+            cause = "stop_io_failed"
+        elif lease.stop_source == "handler_exception":
+            cause = "control_handler_failed"
+        elif lease.stop_source is not None:
+            cause, terminal_state = "operator_cancel", "cancelled"
+        elif lease.deadline_expired:
+            cause = "lease_deadline_expired"
+        elif lease.cancel_event.is_set() or outcome.get("reason") == "motion_cancelled":
+            cause, terminal_state = "motion_cancelled", "cancelled"
+        elif error is None and outcome.get("ok") is True:
+            if deadline_reached or cause == "coverage_complete":
+                terminal_state = "completed"
+            elif outcome.get("reason") == "max_duration" or cause == "deadline_reached":
+                cause = "deadline_unverified"
         with mission_lock:
-            mission["finished_at"] = time.time()
-            mission["result"] = result
-            mission["error"] = error
-            if lease.cancel_event.is_set() or (result or {}).get("reason") == "motion_cancelled":
-                mission["state"] = "cancelled"
-            elif error is not None or not bool((result or {}).get("ok")):
-                mission["state"] = "failed"
-            else:
-                mission["state"] = "completed"
+            mission.update(finished_at=time.time(), result=result,
+                           error=error or ("final_stop_failed:" + stop_error if stop_error else None),
+                           state=terminal_state, mission_outcome=terminal_state, cause=cause,
+                           primitive=outcome.get("primitive"), primitive_reason=outcome.get("primitive_reason"),
+                           requested_s=requested, elapsed_s=outcome.get("elapsed_s", round(elapsed, 2)),
+                           deadline_reached=deadline_reached, stop_confirmed=stop_confirmed,
+                           release_id=uuid.uuid4().hex if released else None)
             if _active_mission is mission:
                 _active_mission = None
-            # Mint only after the exact mission lease has ended.
-            mission["release_id"] = uuid.uuid4().hex
-            _latest_mission = mission
+                _latest_mission = mission
         remember("autonomous_mission_finished", mission_id=mission["id"], state=mission["state"],
-                 reason=(result or {}).get("reason"), error=error)
+                 reason=outcome.get("reason"), error=mission["error"])
 
 
 def start_autonomous_mission(mode="coverage", duration_s=180.0, **options):
@@ -3206,6 +3304,8 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
     actual_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7fffffff)
     rng = random.Random(actual_seed)
     started = time.time()
+    started_mono = time.monotonic()
+    deadline = started_mono + max_duration
     trace = []
     excluded_world = deque(maxlen=16)
     selected_target_world = None
@@ -3215,11 +3315,12 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
     consecutive_turn_recoveries = 0
     gait_action = None
     reason = "max_duration"
+    failure = None
     active_explore = {"active": True, "mode": "frontier_explore", "started_at": started, "name": name, "chaos": chaos, "seed": actual_seed}
 
     with motion_lock:
         try:
-            while time.time() - started < max_duration:
+            while time.monotonic() < deadline:
                 if motion_is_cancelled():
                     reason = "motion_cancelled"
                     break
@@ -3254,8 +3355,10 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                     trace.append({"event": "continuous_reverse_replan", "reason": reactive_reason,
                                   "result": reverse})
                     if not reverse.get("ok"):
+                        failure = navigation_failure("continuous_reverse_escape", reverse.get("reason"))
                         reason = "frontier_reverse_failed:" + str(reverse.get("reason"))
                         break
+                    failure = None
                     if selected_target_world is not None:
                         excluded_world.append(selected_target_world)
                     selected_target_world = None
@@ -3341,6 +3444,7 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                     try:
                         gait_action, gait_started = start_or_continue_fluent_forward(gait_action, decision["step"])
                     except AppPacketCollisionVeto as veto:
+                        failure = navigation_failure("app_transaction", "app_packet_collision_veto")
                         stop_burst(2)
                         gait_action = None
                         packet_veto_retries += 1
@@ -3372,9 +3476,9 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                     if gait_action is not None:
                         stop_burst(1)
                         gait_action = None
-                    remaining = max_duration - (time.time() - started)
+                    remaining = deadline - time.monotonic()
                     if remaining < 1.0:
-                        reason = "max_duration"
+                        reason = "max_duration" if remaining <= 0.0 else "insufficient_turn_budget"
                         break
                     target_degrees = (20.0 if str(decision.get("reason", "")).startswith("reactive_")
                                       else max(10.0, min(45.0, abs(math.degrees(float(decision.get("heading_error", 0.0)))))))
@@ -3421,6 +3525,8 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                         gait_action = None
                         turn_reason = (str(motion_window.get("reason", "turn_failed")) if
                                        not motion_window.get("ok") else "turn_no_progress")
+                        if turn_reason != "motion_cancelled" or failure is None:
+                            failure = navigation_failure("guarded_slam_turn", turn_reason)
                         after_stop = snapshot()
                         next_turn = turn_failure_reassessment(
                             decision["action"], {"reason": turn_reason}, after_stop)
@@ -3436,15 +3542,18 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                             selected_meta = None
                             stall_count = 0
                             continue
-                        reason = turn_reason
+                        reason = failure[2]
                         break
 
                 if not motion_window["ok"]:
+                    if motion_window["reason"] != "motion_cancelled" or failure is None:
+                        failure = navigation_failure("forward", motion_window["reason"])
                     if motion_window["reason"] == "obstacle_during_fluent_forward":
                         continue
                     reason = motion_window["reason"]
                     break
 
+                failure = None
                 if decision["action"] == "forward" and translated >= 0.008:
                     consecutive_turn_recoveries = 0
 
@@ -3457,19 +3566,21 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                     selected_target_world = None
                     selected_meta = None
                     stall_count = 0
+        except AppPacketCollisionVeto:
+            reason = "app_packet_collision_veto"
+            failure = navigation_failure("app_transaction", reason)
         except Exception as exc:
             reason = "exception:" + repr(exc)
             with state_lock:
                 state["last_error"] = repr(exc)
         finally:
+            decided_at = time.monotonic()
             stop_burst(3)
             active_explore = None
 
     result = {
-        "ok": reason in ("max_duration", "coverage_complete_or_no_reachable_frontiers", "dry_run_plan_ready"),
+        **navigation_terminal(reason, failure, decided_at, started_mono, deadline),
         "mode": "frontier_explore",
-        "reason": reason,
-        "elapsed_s": round(time.time() - started, 2),
         "chaos": chaos,
         "seed": actual_seed,
         "dry_run": bool(dry_run),
@@ -3482,7 +3593,7 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
         saved_path = save_frontier_trace(name, result)
     result["saved_path"] = saved_path
     last_run = result
-    remember("frontier_explore_done", reason=reason, elapsed_s=result["elapsed_s"], saved_path=saved_path, chaos=chaos, seed=actual_seed)
+    remember("frontier_explore_done", reason=result["reason"], elapsed_s=result["elapsed_s"], saved_path=saved_path, chaos=chaos, seed=actual_seed)
     return result
 
 
@@ -3618,7 +3729,7 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
     required_progress = math.radians(max(10.0, degrees - tolerance_degrees))
     turn_step = max(30, min(50, int(step or 30)))
     started = time.monotonic()
-    reason = "max_duration"
+    reason = "turn_timeout"
     trace = []
 
     with motion_lock:
@@ -3700,6 +3811,8 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
                     window_started = elapsed
                     window_start_progress = progress
                 time.sleep(poll_interval)
+        except AppPacketCollisionVeto:
+            reason = "app_packet_collision_veto"
         except Exception as exc:
             reason = "exception:" + repr(exc)
             with state_lock:

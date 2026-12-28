@@ -376,6 +376,7 @@ class FrontierIntegrationTests(unittest.TestCase):
                              "left": 0.8, "right": 0.8, "rear": 0.8}}), \
              patch.object(bridge, "scan_ok", return_value=True), \
              patch.object(bridge, "slam_ok", return_value=True), \
+             patch.dict(bridge.state, {"moving": False}), \
              patch.object(bridge, "lidar_walk", side_effect=fake_walk), \
              patch.object(bridge, "stop_burst", return_value=None):
             accepted = bridge.start_autonomous_mission("coverage", 90, save=False)
@@ -401,7 +402,7 @@ class FrontierIntegrationTests(unittest.TestCase):
         self.assertEqual(bridge.mission_snapshot()["state"], "cancelled")
         self.assertIsNone(bridge.active_motion_lease())
 
-    def test_five_minute_coverage_worker_preserves_duration_and_releases_lease(self):
+    def test_five_minute_worker_preserves_duration_but_rejects_a_bare_max_duration_label(self):
         observed = []
         with patch.object(bridge, 'snapshot', return_value={
                 'scan_seen': True, 'scan_age_s': .01,
@@ -410,6 +411,7 @@ class FrontierIntegrationTests(unittest.TestCase):
                                           'left', 'right', 'rear'), 1.2)}), \
                 patch.object(bridge, 'scan_ok', return_value=True), \
                 patch.object(bridge, 'slam_ok', return_value=True), \
+                patch.dict(bridge.state, {'moving': False}), \
                 patch.object(bridge, 'lidar_walk', side_effect=lambda **kw: (
                     observed.append(kw) or {'ok': True, 'reason': 'max_duration'})), \
                 patch.object(bridge, 'stop_burst', return_value=None):
@@ -420,7 +422,9 @@ class FrontierIntegrationTests(unittest.TestCase):
                 thread = mission['thread']
             thread.join(1)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(bridge.mission_snapshot()['state'], 'completed')
+        self.assertEqual(bridge.mission_snapshot()['state'], 'failed')
+        self.assertEqual(bridge.mission_snapshot()['cause'], 'deadline_unverified')
+        self.assertFalse(bridge.mission_snapshot()['deadline_reached'])
         self.assertEqual(bridge.mission_snapshot()['duration_s'], 300.0)
         self.assertEqual(observed[0]['max_duration'], 300.0)
         self.assertEqual(observed[0]['min_duration'], 300.0)
@@ -435,13 +439,14 @@ class FrontierIntegrationTests(unittest.TestCase):
             entered.set()
             release.wait(2)
             observed.append((kwargs, bridge.active_mission_bias()))
-            return {"ok": True, "reason": "coverage_complete_or_no_reachable_frontiers"}
+            return {"ok": True, "reason": "coverage_complete_or_no_reachable_frontiers", "cause": "coverage_complete"}
         with patch.object(bridge, "snapshot", return_value={
                  "scan_seen": True, "scan_age_s": 0.01, "slam": {"usable": True},
                  "sectors": dict.fromkeys(("front", "front_left", "front_right",
                                            "left", "right", "rear"), 1.2)}), \
              patch.object(bridge, "scan_ok", return_value=True), \
              patch.object(bridge, "slam_ok", return_value=True), \
+             patch.dict(bridge.state, {"moving": False}), \
              patch.object(bridge, "frontier_explore", side_effect=fake_frontier), \
              patch.object(bridge, "stop_burst", return_value=None):
             accepted = bridge.start_autonomous_mission("frontier", 20, chaos=.3)
@@ -888,6 +893,7 @@ class FrontierIntegrationTests(unittest.TestCase):
         pose = {"x": 0.7, "y": 0.7, "yaw": 0.0, "source": "cartographer_slam", "confidence": 0.95, "scan_match_score": None}
 
         with patch.object(bridge.time, "time", side_effect=now), \
+             patch.object(bridge.time, "monotonic", side_effect=now), \
              patch.object(bridge.time, "time_ns", return_value=123456), \
              patch.object(bridge.time, "sleep", return_value=None), \
              patch.object(bridge, "snapshot", side_effect=lambda full=False: dict(status)), \
@@ -897,7 +903,8 @@ class FrontierIntegrationTests(unittest.TestCase):
             result = bridge.frontier_explore(max_duration=2.0, chaos=0.45, seed=7, save=False)
 
         self.assertEqual(result["mode"], "frontier_explore")
-        self.assertTrue(result["ok"] or result["reason"].startswith("turn_no_progress"))
+        self.assertTrue(result["ok"] or result["reason"].startswith("turn_no_progress")
+                        or result["reason"] in ("turn_timeout", "insufficient_turn_budget"))
         self.assertTrue(any(action != "stop" for action, _ in commands))
         self.assertGreaterEqual(len(commands), 1)
         self.assertEqual(stops[-1], 3)

@@ -184,7 +184,7 @@ class RepertoireTests(unittest.TestCase):
             sdk.assert_called_once()
         self.assertIsNone(bridge.snapshot()['motion_lease_id'])
 
-    def test_intervening_completed_mission_invalidates_idle_wave_token(self):
+    def test_intervening_released_mission_invalidates_idle_wave_token(self):
         with urllib.request.urlopen(self.origin + '/mission', timeout=4) as response:
             readback = json.load(response)
         fence = readback['stationary_preflight']
@@ -192,8 +192,8 @@ class RepertoireTests(unittest.TestCase):
         self.assertIsNotNone(fence)
         with (patch.object(bridge, 'scan_ok', return_value=True),
               patch.object(bridge, 'choose_explore_action', return_value=('forward', 20, None)),
-              patch.object(bridge, 'lidar_walk', return_value={'ok': True, 'reason': 'completed'}),
-              patch.object(bridge, 'stop_burst')):
+              patch.object(bridge, 'lidar_walk', return_value={'ok': False, 'reason': 'clearance_stop'}),
+              patch.object(bridge, 'stop_burst', return_value=None)):
             launched = bridge.start_autonomous_mission(mode='local', duration_s=5)
             self.assertTrue(launched['accepted'])
             with bridge.mission_lock:
@@ -202,7 +202,8 @@ class RepertoireTests(unittest.TestCase):
                 worker = mission_record['thread']
             worker.join(3)
             self.assertFalse(worker.is_alive())
-        self.assertEqual(bridge.mission_snapshot()['state'], 'completed')
+        self.assertEqual(bridge.mission_snapshot()['state'], 'failed')
+        self.assertTrue(bridge.mission_snapshot()['release_id'])
         self.assertIsNone(bridge.snapshot()['motion_lease_id'])
         # No active owner remains, but the old idle readback is still invalid.
         with patch.object(bridge, 'sdk_trick', side_effect=AssertionError('no SDK')) as sdk:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -66,7 +67,9 @@ def run(args, *, adapter=None, runner=None):
     child_result = None
     outcome = {"accepted": False, "eyes_exit_code": None,
                "perception_outcome": "not_started", "motion_outcome": "not_started",
-               "motion_reason": None, "cleanup_requested": False}
+               "motion_reason": None, "cleanup_requested": False,
+               "mission_outcome": "not_started", "cause": None, "primitive": None,
+               "primitive_reason": None, "requested_s": args.duration, "elapsed_s": None}
     try:
         response = adapter._json("/mission/start", {
             "mode": "coverage", "duration_s": args.duration,
@@ -74,7 +77,8 @@ def run(args, *, adapter=None, runner=None):
         })
         started = response.get("accepted") is True
         if not started:
-            outcome.update({"motion_outcome": "start_rejected",
+            outcome.update({"motion_outcome": "start_rejected", "mission_outcome": "start_rejected",
+                            "cause": "start_rejected",
                             "reason": response.get("reason") or response.get("error"),
                             "motion_reason": response.get("reason") or response.get("error")})
             return outcome
@@ -112,50 +116,93 @@ def run(args, *, adapter=None, runner=None):
         if started:
             try:
                 current = adapter.mission()
+
+                def exact(mission):
+                    return (mission_id is not None and lease_id is not None
+                            and (mission.get("id"), mission.get("lease_id")) == (mission_id, lease_id))
+
                 active = current.get("mission") or {}
-                if (mission_id and lease_id and active.get("id") == mission_id
-                        and active.get("lease_id") == lease_id
-                        and active.get("state") in {"starting", "running"}):
-                    outcome["cleanup_requested"] = True
-                    cancel_reply = adapter._json("/mission/cancel", {"mission_id": mission_id,
-                                                                       "lease_id": lease_id})
-                    outcome["cleanup_acknowledged"] = (cancel_reply.get("ok") is True
-                                                        and cancel_reply.get("cancelled") is True)
-                    if not outcome["cleanup_acknowledged"]:
-                        outcome["cleanup_error"] = (cancel_reply.get("error") or
-                                                    cancel_reply.get("reason") or
-                                                    "bridge did not confirm successful cancellation and stop")
-                # Cancellation and natural mission completion both release
-                # asynchronously; never report cleanup failure mid-finally.
-                for _ in range(12):
-                    if current["status"].get("motion_lease_id") != lease_id:
+                # When the child's timer ends during the controller's final
+                # stop, give the controller a bounded chance to publish its
+                # own deadline result instead of manufacturing a cancellation.
+                for _ in range(4):
+                    if (not exact(active) or active.get("state") != "running"
+                            or active.get("remaining_s") != 0.0):
                         break
                     time.sleep(0.25)
                     current = adapter.mission()
-                if current["status"].get("motion_lease_id") == lease_id:
-                    raise RuntimeError("mission cleanup unverified: original lease still active")
+                    active = current.get("mission") or {}
+                if (exact(active) and active.get("state") in {"starting", "running"}
+                        and current["status"].get("motion_lease_id") == lease_id):
+                    outcome["cleanup_requested"] = True
+                    try:
+                        cancel_reply = adapter._json("/mission/cancel", {"mission_id": mission_id,
+                                                                           "lease_id": lease_id})
+                        outcome["cleanup_acknowledged"] = (cancel_reply.get("ok") is True
+                                                            and cancel_reply.get("cancelled") is True)
+                        if not outcome["cleanup_acknowledged"]:
+                            outcome["cleanup_error"] = (cancel_reply.get("error") or cancel_reply.get("reason")
+                                                        or "bridge did not confirm successful cancellation and stop")
+                    except (OSError, ValueError) as exc:
+                        # One exact request only. Its reply can be lost after I/O.
+                        outcome.update(cleanup_acknowledged=False, cleanup_error=str(exc))
+                terminal_states = {"completed", "cancelled", "failed"}
+                for _ in range(12):
+                    active = current.get("mission") or {}
+                    live_lease = current["status"].get("motion_lease_id")
+                    if (active and not exact(active)) or live_lease not in (None, lease_id):
+                        break
+                    if live_lease is None and (not active or active.get("state") in terminal_states):
+                        break
+                    time.sleep(0.25)
+                    current = adapter.mission()
                 final_mission = current.get("mission") or {}
-                final_state = (final_mission.get("state") if final_mission.get("id") == mission_id
-                               else "replaced")
-                mission_result = final_mission.get("result") or {}
-                motion_reason = final_mission.get("error")
-                if not motion_reason and isinstance(mission_result, dict):
-                    motion_reason = mission_result.get("reason")
-                if not motion_reason:
-                    motion_reason = outcome.get("cleanup_error")
-                if final_state == "failed":
+                live_lease = current["status"].get("motion_lease_id")
+                replaced = (bool(final_mission) and not exact(final_mission)
+                            or live_lease not in (None, lease_id))
+                final_state = ("replaced" if replaced else
+                               final_mission.get("state") if exact(final_mission) else None)
+                terminal = exact(final_mission) and not replaced and final_state in terminal_states
+                released = terminal and live_lease is None and bool(final_mission.get("release_id"))
+                stopped = (released and final_mission.get("stop_confirmed") is True
+                           and current["status"].get("moving") is False)
+                mission_result = (final_mission.get("result") or {}) if terminal else {}
+                motion_reason = (final_mission.get("error") or mission_result.get("reason")) if terminal else None
+                motion_reason = motion_reason or outcome.get("cleanup_error")
+                elapsed = final_mission.get("elapsed_s") if terminal else None
+                cause = final_mission.get("cause") if terminal else None
+                if replaced:
+                    cause = "owner_replaced"
+                elif not terminal:
+                    cause = "terminal_unverified"
+                elif not stopped and cause in (None, "operator_cancel", "deadline_reached"):
+                    cause = ("stop_io_failed" if outcome.get("cleanup_error") else
+                             "deadline_unverified" if cause in (None, "deadline_reached") and final_state == "completed"
+                             else "stop_unverified")
+                deadline_verified = (final_state == "completed" and cause == "deadline_reached" and stopped
+                                     and final_mission.get("deadline_reached") is True
+                                     and final_mission.get("requested_s") == args.duration
+                                     and isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+                                     and math.isfinite(elapsed)
+                                     and elapsed >= args.duration)
+                if deadline_verified:
+                    motion_outcome = "completed"
+                elif final_state == "failed" or cause == "stop_io_failed":
                     motion_outcome = "failed"
                 elif final_state == "completed":
-                    motion_outcome = "completed"
-                elif (final_state == "cancelled" and outcome["cleanup_requested"]
-                      and outcome.get("cleanup_acknowledged") is True):
+                    cause = "deadline_unverified" if cause in (None, "deadline_reached") else cause
+                    motion_outcome = "unverified_or_external_termination"
+                elif (final_state == "cancelled" and cause == "operator_cancel" and stopped
+                      and outcome["cleanup_requested"] and outcome.get("cleanup_acknowledged") is True):
                     motion_outcome = "intentional_cleanup"
                 else:
                     motion_outcome = "unverified_or_external_termination"
-                outcome.update({"final_mission_state": final_state,
-                                "original_lease_released": True,
-                                "motion_outcome": motion_outcome,
-                                "motion_reason": motion_reason})
+                outcome.update(final_mission_state=final_state, original_lease_released=released,
+                               stop_confirmed=stopped, deadline_verified=deadline_verified,
+                               motion_outcome=motion_outcome, mission_outcome=motion_outcome,
+                               motion_reason=motion_reason, cause=cause, elapsed_s=elapsed,
+                               primitive=final_mission.get("primitive") if terminal else None,
+                               primitive_reason=final_mission.get("primitive_reason") if terminal else None)
             except Exception as exc:
                 # Do not hide an earlier model error or invent a successful stop.
                 print(json.dumps({"cleanup_unverified": str(exc), "mission_id": mission_id,
@@ -168,7 +215,7 @@ def main():
     print(json.dumps(result, sort_keys=True))
     return 0 if (result.get("accepted") and result.get("eyes_exit_code") == 0
                  and not result.get("cleanup_error")
-                 and result.get("motion_outcome") in {"completed", "intentional_cleanup"}) else 1
+                 and result.get("deadline_verified") is True) else 1
 
 
 if __name__ == "__main__":

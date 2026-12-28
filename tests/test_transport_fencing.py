@@ -4,8 +4,11 @@ Only observations and external I/O are faked. Navigation, packet construction,
 leases, cancellation, watchdog and stop transactions execute production code.
 The final test documents the known limit: an already-entered write cannot be revoked.
 """
+import http.client
 import importlib.util
+import json
 from pathlib import Path
+import socket
 import threading
 import time
 import unittest
@@ -272,6 +275,80 @@ class TransportFencingTests(unittest.TestCase):
         self.assertEqual(self.first_writes(), [bridge.pkt(0x0F, [1])])
         self.assertTrue(self.lease.cancel_event.is_set())
 
+    def test_detected_veto_remains_the_terminal_cause_when_cancel_races(self):
+        # Interleave the exact cancel request after the real guard saw the veto.
+        server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
+        http_worker = threading.Thread(target=server.serve_forever, daemon=True)
+        http_worker.start()
+        self.addCleanup(http_worker.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def cancel_over_loopback(replies):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=4)
+            try:
+                # The shared create_connection is fenced for fake motor sockets.
+                conn.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                conn.sock.settimeout(4)
+                conn.sock.connect(("127.0.0.1", server.server_port))
+                conn.request("POST", "/mission/cancel", json.dumps({
+                    "mission_id": self.mission["id"], "lease_id": self.lease.lease_id}))
+                response = conn.getresponse()
+                replies.append((response.status, json.loads(response.read())))
+            finally:
+                conn.close()
+
+        original_guard = bridge.app_packet_guard
+        for stage, behavior, expected in (
+            ("recv", "block", []),
+            ("motion", "block", [bridge.pkt(0x0F, [1])]),
+            ("motion", "partial", [bridge.pkt(0x0F, [1]), b"$0"]),
+        ):
+            with self.subTest(stage=stage, behavior=behavior):
+                self.status["sectors"]["left"] = 2.0
+                self.lease = bridge.MotionLease("transport-" + behavior + stage, "offline", time.monotonic() + 60)
+                self.mission.update(lease=self.lease, lease_id=self.lease.lease_id, finished_at=None)
+                bridge._active_motion_lease = self.lease
+                bridge._active_mission = self.mission
+                observed = threading.Event()
+                drain = threading.Event()
+
+                def hold_veto(*args, **kwargs):
+                    try:
+                        original_guard(*args, **kwargs)
+                    except bridge.AppPacketCollisionVeto:
+                        observed.set()
+                        if not drain.wait(3):
+                            raise AssertionError("cancel did not reach a known veto")
+                        raise
+
+                with patch.object(bridge, "app_packet_guard", side_effect=hold_veto):
+                    worker = self.start(stage, behavior)
+                    self.status["sectors"]["left"] = 0.087
+                    self.rig.release.set()
+                    replies = []
+                    cancel = threading.Thread(target=cancel_over_loopback, args=(replies,), daemon=True)
+                    try:
+                        self.assertTrue(observed.wait(1), "live veto was not observed")
+                        cancel.start()
+                        self.workers.append(cancel)
+                        self.assertTrue(self.lease.cancel_event.wait(1), "cancel did not latch")
+                    finally:
+                        drain.set()
+                        self.finish(worker)
+                        if cancel.ident:
+                            cancel.join(4)
+                    self.assertFalse(cancel.is_alive())
+                self.assertEqual(self.first_writes(), expected)
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0][0], 200)
+                self.assertTrue(replies[0][1]["cancelled"])
+                self.assertEqual(self.mission["state"], "failed")
+                self.assertEqual(self.mission["cause"], "clearance_veto")
+                self.assertEqual(self.mission["primitive_reason"], "app_packet_collision_veto")
+                self.assertTrue(self.mission["stop_confirmed"])
+                self.assertIsNotNone(self.mission["release_id"])
+
     def test_stale_sensors_after_connect_veto_all_packets(self):
         worker = self.start("connect")
         self.status["scan_age_s"] = 30
@@ -286,6 +363,9 @@ class TransportFencingTests(unittest.TestCase):
         self.assertEqual(self.rig.writes, [])
         self.assertIs(bridge.active_motion_lease(), replacement)
         self.assertFalse(replacement.cancel_event.is_set())
+        self.assertEqual(self.mission["cause"], "owner_replaced")
+        self.assertFalse(self.mission["stop_confirmed"])
+        self.assertIsNone(self.mission["release_id"])
 
     def test_watchdog_latches_without_waiting_for_blocked_worker_transport(self):
         worker = self.start("recv")
