@@ -216,6 +216,7 @@ state = {
     "scan_seen": False,
     "scan_at": None,
     "scan_count": 0,
+    "scan_provenance": None,
     "sectors": {},
     "moving": False,
     "posture": "standing",
@@ -288,6 +289,7 @@ class AppPacketCollisionVeto(MotionCancelled):
         self.sectors = dict(sectors)
         self.scan_count = scan_count
         self.sent_bytes = 0
+        self.provenance = None
         super().__init__("app packet collision veto")
 
 
@@ -302,6 +304,69 @@ class MotionLease:
         self.ended_event = threading.Event()
         self.started_at = time.monotonic()
         self.ended_at = None
+        self.dispatch = None  # Most recent motion transaction, never a STOP.
+        self.first_guard = None
+        self.stop_provenance = deque(maxlen=12)
+
+
+def owned_stop_provenance(lease):
+    if lease is None:
+        return []
+    records = list(lease.stop_provenance)
+    if lease.first_guard is not None and not any(r is lease.first_guard for r in records):
+        records.insert(0, lease.first_guard)
+    return records
+
+
+def pose_provenance(status):
+    pose = status.get("pose") or {}
+    slam = status.get("slam") or {}
+    return {"yaw": pose.get("yaw"), "source": pose.get("source"),
+            "stamp_ros_ns": pose.get("stamp_ros_ns"),
+            "accepted_monotonic_s": pose.get("accepted_monotonic_s"),
+            "timestamp_quality": pose.get("timestamp_quality", "missing"),
+            "pose_valid": slam.get("pose_valid"), "tf_lookup_age_s": slam.get("pose_age_s"),
+            "sample_monotonic_s": status.get("robot_monotonic_s")}
+
+
+def capture_stop_decision(reason, command, status=None, *, lease=None, dispatch=None, kind="guard"):
+    """Retain the sample the caller actually used. Never resample or wait here."""
+    decision_at = time.monotonic()
+    if lease is None:
+        lease = getattr(motion_context, "lease", None)
+    if dispatch is None and lease is not None:
+        dispatch = lease.dispatch
+    status = status or {}
+    scan_id = status.get("scan_count") if status.get("scan_seen") else None
+    scan = status.get("scan_provenance")
+    if scan is not None and scan.get("scan_id") != scan_id:
+        scan = None
+    pose = pose_provenance(status)
+    tx = dispatch.copy() if dispatch is not None else {}
+    record = {
+        "kind": kind, "reason": reason, "boot_id": BOOT_ID,
+        "lease_id": None if lease is None else lease.lease_id,
+        "lease_source": None if lease is None else lease.source,
+        "mission_id": None, "command": command or tx.get("command"),
+        "dispatch_command": tx.get("command"), "dispatch_backend": tx.get("backend"),
+        "scan_id": scan_id, "scan": scan, "scan_age_s": status.get("scan_age_s"),
+        "sectors": dict(status["sectors"]) if status.get("sectors") is not None else None,
+        "pose": pose, "stop_decision_yaw": pose["yaw"], "settled_yaw": None, "settled_pose": None,
+        "bytes_possibly_written": tx.get("bytes_possibly_written"),
+        "timing": {"pre_gate_s": tx.get("pre_gate_s"), "last_gate_s": tx.get("last_gate_s"),
+                   "pre_write_s": tx.get("pre_write_s"), "sample_s": status.get("robot_monotonic_s"),
+                   "stop_decision_s": decision_at, "stop_started_s": None,
+                   "stop_first_attempt_s": None, "stop_completed_s": None},
+        "stop_error": None,
+    }
+    if lease is not None:
+        mission = _active_mission
+        if mission is not None and mission.get("lease") is lease:
+            record["mission_id"] = mission["id"]
+        if kind == "guard" and lease.first_guard is None:
+            lease.first_guard = record
+        lease.stop_provenance.append(record)
+    return record
 
 
 def active_motion_lease():
@@ -328,7 +393,8 @@ def motion_lease_watchdog(lease):
                 state["motion_cancelled"] = True
             remember("motion_lease_watchdog_deadline", lease_id=lease.lease_id, source=lease.source)
             try:
-                stop_burst(3)
+                capture_stop_decision("lease_deadline_expired", None, lease=lease, kind="cancel")
+                observed_stop_burst(3, owner=lease)
             except Exception as exc:
                 remember("motion_lease_watchdog_stop_failed", lease_id=lease.lease_id, error=repr(exc))
         return
@@ -390,7 +456,10 @@ def end_motion(lease):
 def run_owned_motion(source, callback, max_duration=600.0):
     lease = begin_motion(source, max_duration=max_duration)
     try:
-        return callback()
+        result = callback()
+        if isinstance(result, dict) and lease.stop_provenance:
+            result = dict(result, stop_provenance=owned_stop_provenance(lease))
+        return result
     finally:
         end_motion(lease)
 
@@ -535,12 +604,14 @@ def motion_clearance_ok(action, sec):
     return False
 
 
-def app_packet_guard(action, lease, deadline, stop_seq=None):
+def app_packet_guard(action, lease, deadline, stop_seq=None, dispatch=None):
     """Host-side fence, not a guarantee that TCP bytes can be revoked.
 
     Recheck after every potentially blocking wait. The receiver does not
     enforce these tokens and SDK writes are opaque.
     """
+    if dispatch is not None:
+        dispatch["last_gate_s"] = time.monotonic()
     # Read identity without waiting for ownership: cancellation holds that lock
     # while draining app I/O. This is intentionally not claimed linearizable.
     owner = _active_motion_lease
@@ -566,14 +637,18 @@ def app_packet_guard(action, lease, deadline, stop_seq=None):
     status = snapshot()
     sec = validated_sector_values(status.get("sectors") or {})
     if not scan_ok(status) or sec is None:
+        capture_stop_decision("app_packet_local_sensors_invalid", action, status, lease=lease, dispatch=dispatch)
         raise MotionCancelled("app packet local sensors invalid")
     safe = motion_clearance_ok(action, sec)
     if action in ("back", "backward"):
         safe = safe and slam_ok(status)
     if not safe:
+        evidence = capture_stop_decision("app_packet_collision_veto", action, status, lease=lease, dispatch=dispatch)
         remember("app_packet_collision_veto", action=action, scan_count=status.get("scan_count"),
                  sectors=sec)
-        raise AppPacketCollisionVeto(action, sec, status.get("scan_count"))
+        veto = AppPacketCollisionVeto(action, sec, status.get("scan_count"))
+        veto.provenance = evidence
+        raise veto
     # Snapshot/mission lock acquisition can itself outlast authority.
     if (lease.cancel_event.is_set() or lease.ended_event.is_set()
             or time.monotonic() >= min(deadline, lease.deadline)):
@@ -582,26 +657,35 @@ def app_packet_guard(action, lease, deadline, stop_seq=None):
         raise MotionCancelled("app packet ownership lost during validation")
 
 
-def app_write_packet(sock, packet, action, lease, deadline, stop_seq=None):
+def app_write_packet(sock, packet, action, lease, deadline, stop_seq=None, dispatch=None):
     """Owned motion never uses sendall's uncancellable internal retry loop."""
     offset = 0
     try:
-        app_packet_guard(action, lease, deadline, stop_seq)
+        app_packet_guard(action, lease, deadline, stop_seq, dispatch)
         if lease is None or action == "stop":
             sock.sendall(packet)
             return
         sock.setblocking(False)
         while offset < len(packet):
-            app_packet_guard(action, lease, deadline, stop_seq)
+            app_packet_guard(action, lease, deadline, stop_seq, dispatch)
+            if dispatch is not None:
+                # Until send returns, a concurrent cancel cannot know how much
+                # went out. A known no-write result restores the prior state.
+                before_write = dispatch["bytes_possibly_written"]
+                dispatch.update(pre_write_s=time.monotonic(), bytes_possibly_written=True)
             try:
                 written = sock.send(packet[offset:])
             except (BlockingIOError, InterruptedError):
+                if dispatch is not None:
+                    dispatch["bytes_possibly_written"] = before_write
                 lease.cancel_event.wait(0.005)
                 continue
             if written <= 0:
+                if dispatch is not None:
+                    dispatch["bytes_possibly_written"] = before_write
                 raise ConnectionError("app socket closed during packet")
             offset += written
-        app_packet_guard(action, lease, deadline, stop_seq)
+        app_packet_guard(action, lease, deadline, stop_seq, dispatch)
     except AppPacketCollisionVeto as veto:
         veto.sent_bytes = offset
         raise
@@ -617,8 +701,14 @@ def app_transaction(action, packets):
     stop_seq = _last_stop_seq
     deadline = time.monotonic() + 1.5
     sent_any = False
+    dispatch = None
+    if lease is not None and action != "stop":
+        dispatch = {"command": action, "backend": "app", "pre_gate_s": time.monotonic(),
+                    "bytes_possibly_written": False}
+        lease.dispatch = dispatch
+    prior_guard = lease.stop_provenance[-1] if dispatch is not None and lease.stop_provenance else None
     try:
-        app_packet_guard(action, lease, deadline, stop_seq)
+        app_packet_guard(action, lease, deadline, stop_seq, dispatch)
         # Connection setup and greeting cannot hold the register-write lock:
         # /stop must be able to acquire it while an owned socket stalls here.
         with socket.create_connection((HOST, APP_PORT), timeout=1.2) as sock:
@@ -632,9 +722,9 @@ def app_transaction(action, packets):
                     # still recheck lease, deadline, sensors and stop sequence.
                     pass
             with app_io_lock:
-                app_packet_guard(action, lease, deadline, stop_seq)
+                app_packet_guard(action, lease, deadline, stop_seq, dispatch)
                 for packet, delay in packets:
-                    app_write_packet(sock, packet, action, lease, deadline, stop_seq)
+                    app_write_packet(sock, packet, action, lease, deadline, stop_seq, dispatch)
                     sent_any = True
                     if delay:
                         if lease is not None and action != "stop":
@@ -660,6 +750,9 @@ def app_transaction(action, packets):
                          and not getattr(exc, "sent_bytes", 0))
         if lease is not None and action != "stop" and not prewrite_veto:
             lease.cancel_event.set()
+            latest = lease.stop_provenance[-1] if lease.stop_provenance else None
+            if isinstance(exc, MotionCancelled) and latest is prior_guard and lease.stop_source is None:
+                capture_stop_decision(str(exc), action, lease=lease, dispatch=dispatch, kind="fence")
         raise
 
 
@@ -851,6 +944,22 @@ def sdk_init():
             raise
 
 
+def sdk_dispatch_start(action):
+    lease = getattr(motion_context, "lease", None)
+    if lease is None or action == "stop":
+        return None
+    at = time.monotonic()
+    lease.dispatch = {"command": action, "backend": "sdk", "pre_gate_s": at, "last_gate_s": at,
+                      "bytes_possibly_written": False}
+    return lease.dispatch
+
+
+def sdk_dispatch_write(dispatch):
+    if dispatch is not None:
+        # The SDK call is opaque; this is the last observable point before it.
+        dispatch.update(pre_write_s=time.monotonic(), bytes_possibly_written=True)
+
+
 def sdk_send(action: str, step=None):
     action = str(action).lower()
     if action != "stop" and state["posture"] != "standing":
@@ -860,6 +969,7 @@ def sdk_send(action: str, step=None):
     aliases = {"backward": "back", "turn_left": "turnleft", "turn_right": "turnright", "rotate_left": "turnleft", "rotate_right": "turnright"}
     action = aliases.get(action, action)
     with sdk_io_lock:
+        dispatch = sdk_dispatch_start(action)
         if action != "stop" and motion_is_cancelled():
             raise MotionCancelled("motion cancelled before SDK command")
         if action == "stop":
@@ -872,16 +982,19 @@ def sdk_send(action: str, step=None):
             if errors:
                 raise RuntimeError("SDK stop/axis neutralization failed: " + "; ".join(errors))
         elif action in ("forward", "back"):
+            sdk_dispatch_write(dispatch)
             sdk_apply_motion_profile(g)
             g.move_y(0)
             g.turn(0)
             getattr(g, action)(step)
         elif action in ("left", "right"):
+            sdk_dispatch_write(dispatch)
             sdk_apply_motion_profile(g)
             g.move_x(0)
             g.turn(0)
             getattr(g, action)(step)
         elif action in ("turnleft", "turnright"):
+            sdk_dispatch_write(dispatch)
             sdk_apply_motion_profile(g)
             g.move_x(0)
             g.move_y(0)
@@ -908,8 +1021,10 @@ def sdk_curve(direction, forward_step=20, yaw_step=30):
         raise ValueError("curve direction must be left or right")
     g = sdk_init()
     with sdk_io_lock:
+        dispatch = sdk_dispatch_start("curve" + direction)
         if motion_is_cancelled():
             raise MotionCancelled("motion cancelled before SDK curve")
+        sdk_dispatch_write(dispatch)
         sdk_apply_motion_profile(g)
         g.move_x(abs(int(forward_step)))
         signed_yaw = abs(int(yaw_step)) if direction == "left" else -abs(int(yaw_step))
@@ -929,8 +1044,10 @@ def sdk_straighten():
         raise MotionBusy("locomotion refused while sitting")
     g = sdk_init()
     with sdk_io_lock:
+        dispatch = sdk_dispatch_start("forward")
         if motion_is_cancelled():
             raise MotionCancelled("motion cancelled before SDK straighten")
+        sdk_dispatch_write(dispatch)
         g.turn(0)
         now = time.time()
         with state_lock:
@@ -1074,11 +1191,35 @@ def _bump_stop_seq():
         _last_stop_seq += 1
 
 
+def observed_stop_burst(n, *, extra=(), owner=None):
+    """Associate observations with the existing STOP, without borrowing authority."""
+    previous = getattr(motion_context, "stop_observation", ())
+    motion_context.stop_observation = (*owned_stop_provenance(owner), *extra)
+    try:
+        return stop_burst(n)
+    finally:
+        motion_context.stop_observation = previous
+
+
 def stop_burst(n=3):
     lease = getattr(motion_context, "lease", None)
     if lease is not None and active_motion_lease() is not lease:
         return "stop_ownership_lost"
     _bump_stop_seq()  # Includes direct watchdog/cleanup stop paths.
+    started = time.monotonic()
+    pending = []
+    for record in (*owned_stop_provenance(lease), *getattr(motion_context, "stop_observation", ())):
+        timing = record["timing"]
+        if timing["stop_started_s"] is None and timing["stop_decision_s"] <= started:
+            timing["stop_started_s"] = started
+            pending.append(record)
+
+    def mark_first_attempt():
+        if pending and pending[0]["timing"]["stop_first_attempt_s"] is None:
+            at = time.monotonic()
+            for record in pending:
+                record["timing"]["stop_first_attempt_s"] = at
+
     sdk_errors = []
     sdk_ok = False
     app_errors = []
@@ -1087,6 +1228,7 @@ def stop_burst(n=3):
     if primary == "app":
         for _ in range(n):
             try:
+                mark_first_attempt()
                 app_send("stop")
                 app_ok = True
             except Exception as e:
@@ -1106,6 +1248,7 @@ def stop_burst(n=3):
         with sdk_io_lock:
             for _ in range(n):
                 try:
+                    mark_first_attempt()
                     sdk_send("stop")
                     sdk_ok = True
                 except Exception as e:
@@ -1128,6 +1271,11 @@ def stop_burst(n=3):
         state["moving"] = False
         if err:
             state["last_error"] = err
+    completed = time.monotonic()
+    for record in pending:
+        record["timing"]["stop_completed_s"] = completed
+        record["stop_error"] = err
+        remember("stop_provenance", provenance=record)
     remember("stop_burst", n=n, error=err, primary_backend=primary,
              app_error=app_errors[-1] if app_errors else None,
              app_ok=app_ok, sdk_ok=sdk_ok)
@@ -1149,45 +1297,63 @@ def request_stop(source="api", n=3):
         with state_lock:
             state["motion_cancelled"] = True
             _last_stop_seq += 1  # Latch before any stop I/O; never revive old handshakes.
+        if lease is not None:
+            capture_stop_decision(str(source), None, lease=lease, kind="cancel")
         remember("motion_cancel_requested", source=str(source), lease_id=None if lease is None else lease.lease_id)
-        return stop_burst(n)
+        return observed_stop_burst(n, owner=lease)
     finally:
         with motion_owner_lock:
             _stop_in_progress -= 1
             _idle_gesture_preflight = None  # No pre-STOP token survives I/O or overlap.
 
 
-def sector_min(msg, deg_a, deg_b):
-    vals = []
+def sector_min_beam(msg, deg_a, deg_b):
+    nearest = None
     angle = msg.angle_min
     inc = msg.angle_increment
-    for r in msg.ranges:
+    for i, r in enumerate(msg.ranges):
         d = math.degrees(angle)
         while d <= -180:
             d += 360
         while d > 180:
             d -= 360
         inside = (deg_a <= d <= deg_b) if deg_a <= deg_b else (d >= deg_a or d <= deg_b)
-        if inside and math.isfinite(float(r)) and float(r) > 0.03:
-            vals.append(float(r))
+        if inside:
+            r = float(r)
+            if math.isfinite(r) and r > 0.03 and (nearest is None or r < nearest):
+                nearest, index, bearing = r, i, d
         angle += inc
-    return min(vals) if vals else None
+    return None if nearest is None else {"index": index, "angle_deg": bearing, "range_m": nearest}
+
+
+def header_stamp_ns(header):
+    stamp = getattr(header, "stamp", None)
+    sec, ns = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+    if isinstance(sec, int) and isinstance(ns, int) and sec >= 0 and 0 <= ns < 10**9:
+        return sec * 10**9 + ns or None
+    return None
 
 
 def scan_callback(msg):
-    sectors = {
-        "front": sector_min(msg, -20, 20),
-        "front_left": sector_min(msg, 20, 65),
-        "front_right": sector_min(msg, -65, -20),
-        "left": sector_min(msg, 65, 115),
-        "right": sector_min(msg, -115, -65),
-        "rear": sector_min(msg, 150, -150),
+    received_at = time.monotonic()
+    header = getattr(msg, "header", None)
+    beams = {
+        "front": sector_min_beam(msg, -20, 20),
+        "front_left": sector_min_beam(msg, 20, 65),
+        "front_right": sector_min_beam(msg, -65, -20),
+        "left": sector_min_beam(msg, 65, 115),
+        "right": sector_min_beam(msg, -115, -65),
+        "rear": sector_min_beam(msg, 150, -150),
     }
+    sectors = {name: None if beam is None else beam["range_m"] for name, beam in beams.items()}
+    scan = {"stamp_ros_ns": header_stamp_ns(header), "received_monotonic_s": received_at,
+            "frame_id": getattr(header, "frame_id", None), "sector_min_beams": beams}
     with state_lock:
         state["scan_seen"] = True
         state["scan_at"] = time.time()
         state["scan_count"] += 1
         state["sectors"] = sectors
+        state["scan_provenance"] = {**scan, "scan_id": state["scan_count"]}
         # Store a compact downsampled scan for occupancy mapping. Angles are robot-frame radians.
         ranges = []
         angle = float(msg.angle_min)
@@ -1395,6 +1561,7 @@ def ros_thread():
                 q = transform.transform.rotation
                 yaw = quaternion_to_yaw(float(q.x), float(q.y), float(q.z), float(q.w))
                 raw_pose = (float(t.x), float(t.y), yaw)
+                pose_stamp_ns = header_stamp_ns(getattr(transform, "header", None))
                 with state_lock:
                     last_motion_at = state.get("last_motion_at")
                     moving_or_settling = bool(state.get("moving")) or bool(
@@ -1414,6 +1581,9 @@ def ros_thread():
                             "y": round(accepted[1], 4),
                             "yaw": round(accepted[2], 4),
                             "source": "guarded_cartographer_slam",
+                            "stamp_ros_ns": pose_stamp_ns,
+                            "accepted_monotonic_s": time.monotonic(),
+                            "timestamp_quality": "ros_tf_header" if pose_stamp_ns is not None else "local_acceptance_only",
                             "confidence": 0.90,
                             "scan_match_score": None,
                         }
@@ -2359,6 +2529,11 @@ def save_frontier_trace(name, result):
     return str(path)
 
 
+def supervised_guard_trip(reason, action, status, started, **details):
+    capture_stop_decision(reason, action, status)
+    return {"ok": False, "reason": reason, "elapsed_s": time.time() - started, **details}
+
+
 def supervise_fluent_forward(duration, poll_s=0.08):
     """Keep an already-started gait active while independently polling safety."""
     started = time.time()
@@ -2367,18 +2542,17 @@ def supervise_fluent_forward(duration, poll_s=0.08):
         if motion_is_cancelled():
             return {"ok": False, "reason": "motion_cancelled", "elapsed_s": time.time() - started}
         st = snapshot()
-        slam = st.get("slam") or {}
         if not scan_ok(st):
-            return {"ok": False, "reason": "scan_stale_during_fluent_forward", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("scan_stale_during_fluent_forward", "forward", st, started)
         if not slam_ok(st):
-            return {"ok": False, "reason": "slam_unusable_during_fluent_forward", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("slam_unusable_during_fluent_forward", "forward", st, started)
         sec = sector_values(st, ("front", "front_left", "front_right", "left", "right", "rear"))
         if sec is None:
-            return {"ok": False, "reason": "lidar_sector_missing_during_fluent_forward", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("lidar_sector_missing_during_fluent_forward", "forward", st, started)
         if (sec["front"] < FORWARD_CORRIDOR_M or sec["front_left"] < FOOTPRINT_DIAGONAL_M or
                 sec["front_right"] < FOOTPRINT_DIAGONAL_M or
                 min(sec["left"], sec["right"]) < FOOTPRINT_SIDE_M):
-            return {"ok": False, "reason": "obstacle_during_fluent_forward", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("obstacle_during_fluent_forward", "forward", st, started)
         time.sleep(min(float(poll_s), max(0.0, deadline - time.time())))
     return {"ok": True, "reason": "window_complete", "elapsed_s": time.time() - started}
 
@@ -2402,36 +2576,33 @@ def supervise_lidar_motion(action, duration, poll_s=0.08, baseline_sectors=None,
             return {"ok": False, "reason": "motion_cancelled", "elapsed_s": time.time() - started}
         st = snapshot()
         if not scan_ok(st):
-            return {"ok": False, "reason": "scan_stale_during_lidar_walk", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("scan_stale_during_lidar_walk", action, st, started)
         sec = sector_values(st, ("front", "front_left", "front_right", "left", "right", "rear"))
         if sec is None:
-            return {"ok": False, "reason": "lidar_sector_missing_during_lidar_walk", "elapsed_s": time.time() - started}
+            return supervised_guard_trip("lidar_sector_missing_during_lidar_walk", action, st, started)
         if action == "forward":
             if (sec["front"] < FORWARD_CORRIDOR_M or sec["front_left"] < FOOTPRINT_DIAGONAL_M or
                     sec["front_right"] < FOOTPRINT_DIAGONAL_M or min(sec["left"], sec["right"]) < FOOTPRINT_SIDE_M):
-                return {"ok": False, "reason": "forward_footprint_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("forward_footprint_breach", action, st, started)
         elif action in ("arcbackleft", "arcbackright"):
             if min(sec.values()) < TURN_SWEEP_M:
-                return {"ok": False, "reason": "reverse_arc_sweep_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("reverse_arc_sweep_breach", action, st, started)
             if sec["rear"] < FOOTPRINT_REAR_M or min(sec["left"], sec["right"]) < FOOTPRINT_SIDE_M:
-                return {"ok": False, "reason": "reverse_arc_envelope_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("reverse_arc_envelope_breach", action, st, started)
             current_front = sum(sec[name] for name in ("front", "front_left", "front_right")) / 3.0
             if baseline_front is None:
                 baseline_front = current_front
             elif baseline_front - current_front > BACKOFF_MAX_FRONT_LOSS_M:
-                return {"ok": False, "reason": "front_clearance_worsening_during_reverse_arc",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("front_clearance_worsening_during_reverse_arc", action, st, started)
         elif action in ("back", "backward"):
             if not slam_ok(st):
-                return {"ok": False, "reason": "slam_unusable_during_backoff",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("slam_unusable_during_backoff", action, st, started)
             if sec["rear"] < FOOTPRINT_REAR_M:
-                return {"ok": False, "reason": "rear_clearance_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("rear_clearance_breach", action, st, started)
             if min(sec["left"], sec["right"]) < FOOTPRINT_SIDE_M:
-                return {"ok": False, "reason": "side_clearance_breach_during_backoff", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("side_clearance_breach_during_backoff", action, st, started)
             if min(sec[name] for name in ("front", "front_left", "front_right")) < FOOTPRINT_FRONT_M:
-                return {"ok": False, "reason": "front_clearance_worsening_during_backoff",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("front_clearance_worsening_during_backoff", action, st, started)
             current_front = sum(sec[name] for name in ("front", "front_left", "front_right")) / 3.0
             if baseline_front is None:
                 baseline_front = current_front
@@ -2440,27 +2611,23 @@ def supervise_lidar_motion(action, duration, poll_s=0.08, baseline_sectors=None,
                 if not isinstance(count, int):
                     # Without scan identity, fail closed on a worsening sample.
                     if baseline_front - current_front > BACKOFF_MAX_FRONT_LOSS_M:
-                        return {"ok": False, "reason": "front_clearance_worsening_during_backoff",
-                                "elapsed_s": time.time() - started}
+                        return supervised_guard_trip("front_clearance_worsening_during_backoff", action, st, started)
                 elif count != last_front_scan_count:
                     last_front_scan_count = count
                     worsening_scans = (worsening_scans + 1 if
                                        baseline_front - current_front > BACKOFF_MAX_FRONT_LOSS_M else 0)
                     if worsening_scans >= 2:
-                        return {"ok": False, "reason": "front_clearance_worsening_during_backoff",
-                                "elapsed_s": time.time() - started}
+                        return supervised_guard_trip("front_clearance_worsening_during_backoff", action, st, started)
             yaw = ((st.get("pose") or {}).get("yaw"))
             if yaw is None:
-                return {"ok": False, "reason": "reverse_yaw_unavailable",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("reverse_yaw_unavailable", action, st, started)
             if baseline_yaw is None:
                 baseline_yaw = float(yaw)
             else:
                 drift = abs(norm_angle(float(yaw) - baseline_yaw))
                 if drift > BACKOFF_MAX_HEADING_DRIFT_RAD:
-                    return {"ok": False, "reason": "heading_drift_during_backoff",
-                            "elapsed_s": time.time() - started,
-                            "heading_drift_degrees": round(math.degrees(drift), 2)}
+                    return supervised_guard_trip("heading_drift_during_backoff", action, st, started,
+                                                 heading_drift_degrees=round(math.degrees(drift), 2))
             if (stop_on_front_gain_m is not None and
                     current_front - baseline_front >= float(stop_on_front_gain_m)):
                 return {"ok": True, "reason": "reverse_clearance_gain_reached",
@@ -2468,28 +2635,25 @@ def supervise_lidar_motion(action, duration, poll_s=0.08, baseline_sectors=None,
                         "front_clearance_gain_m": current_front - baseline_front}
         elif action in ("right", "left"):
             if not motion_clearance_ok(action, sec):
-                return {"ok": False, "reason": "lateral_setup_clearance_breach",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("lateral_setup_clearance_breach", action, st, started)
             current_front = sum(sec[name] for name in ("front", "front_left", "front_right")) / 3.0
             if baseline_front is None:
                 baseline_front = current_front
             elif baseline_front - current_front > 0.02:
-                return {"ok": False, "reason": "front_clearance_worsening_during_lateral_setup",
-                        "elapsed_s": time.time() - started}
+                return supervised_guard_trip("front_clearance_worsening_during_lateral_setup", action, st, started)
             yaw = ((st.get("pose") or {}).get("yaw"))
             if baseline_yaw is None and yaw is not None:
                 baseline_yaw = float(yaw)
             elif baseline_yaw is not None and yaw is not None:
                 drift = abs(norm_angle(float(yaw) - baseline_yaw))
                 if drift > BACKOFF_MAX_HEADING_DRIFT_RAD:
-                    return {"ok": False, "reason": "heading_drift_during_lateral_setup",
-                            "elapsed_s": time.time() - started}
+                    return supervised_guard_trip("heading_drift_during_lateral_setup", action, st, started)
         elif action in ("turnleft", "turnright"):
             if not motion_clearance_ok(action, sec):
-                return {"ok": False, "reason": "turn_sweep_clearance_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("turn_sweep_clearance_breach", action, st, started)
         elif action in ("curveleft", "curveright"):
             if not motion_clearance_ok(action, sec):
-                return {"ok": False, "reason": "fluent_curve_envelope_breach", "elapsed_s": time.time() - started}
+                return supervised_guard_trip("fluent_curve_envelope_breach", action, st, started)
         else:
             return {"ok": False, "reason": "unsupported_reactive_motion", "elapsed_s": time.time() - started}
         time.sleep(min(float(poll_s), max(0.0, deadline - time.time())))
@@ -2721,6 +2885,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 if last_forward_sectors is not None and sudden_forward_blockage(last_forward_sectors, sec):
                     # Yield to a possible person without consuming an escape
                     # action. Neutralize the translating gait before waiting.
+                    capture_stop_decision("sudden_forward_blockage", current_action, st)
                     stop_burst(2)
                     current_action = None
                     last_forward_sectors = None
@@ -2755,6 +2920,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                     values = validated_sector_values(sec)
                     if (current_action is not None and
                             (values is None or not motion_clearance_ok(current_action, values))):
+                        capture_stop_decision("clearance_at_deadline", current_action, st)
                         failure = failure or navigation_failure(current_action, "clearance_at_deadline")
                     break
                 if (forced_turn_action and scan_ok(st) and slam_ok(st) and
@@ -2780,6 +2946,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                             not motion_clearance_ok(committed_turn, sec) or
                             min(sec.values()) < RECOVERY_TURN_START_M):
                         reason = "committed_turn_space_missing"
+                        capture_stop_decision(reason, committed_turn, st)
                         break
                     action, why = committed_turn, "committed_escape_pivot"
                 elif action in ('turnleft', 'turnright') and why != 'turn_after_stopped_backoff':
@@ -2789,6 +2956,7 @@ def lidar_walk(max_duration=60.0, save=True, coverage_goal=False, min_duration=6
                 if can_continue_in_gait_curve(action, current_action, sec):
                     action, why = "forward", "continue_in_gait_curve"
                 if action == "stop":
+                    capture_stop_decision(why, current_action, st)
                     stop_burst(3)
                     current_action = None
                     reason = why
@@ -3000,6 +3168,8 @@ def mission_snapshot():
             return None
         value = {key: item for key, item in mission.items()
                  if key not in ("thread", "lease", "bias", "_started_monotonic")}
+        if mission is _active_mission:
+            value["stop_provenance"] = owned_stop_provenance(mission.get("lease"))
         started_mono = mission.get("_started_monotonic")
         # Backwards-compatible readback: no semantic execution path exists.
         value["semantic_execution_enabled"] = False
@@ -3146,6 +3316,7 @@ def _autonomous_mission_worker(mission, lease, options):
                            primitive=outcome.get("primitive"), primitive_reason=outcome.get("primitive_reason"),
                            requested_s=requested, elapsed_s=outcome.get("elapsed_s", round(elapsed, 2)),
                            deadline_reached=deadline_reached, stop_confirmed=stop_confirmed,
+                           stop_provenance=owned_stop_provenance(lease),
                            release_id=uuid.uuid4().hex if released else None)
             if _active_mission is mission:
                 _active_mission = None
@@ -3349,6 +3520,7 @@ def frontier_explore(name="dog_frontier", max_duration=60.0, chaos=0.45, seed=No
                 reactive_action, _, reactive_reason = choose_explore_action(sec)
                 if reactive_action == "stop":
                     reason = "frontier_footprint_clearance_stop:" + reactive_reason
+                    capture_stop_decision(reason, gait_action, st)
                     break
                 if reactive_action in ("back", "backward"):
                     reverse = continuous_reverse_escape(sec, pose_copy())
@@ -3693,6 +3865,7 @@ def forward_continuous_until(target_front=FOOTPRINT_FRONT_M, max_duration=5.0, m
                 if required["front"] < FOOTPRINT_FRONT_M or diagonal < FOOTPRINT_DIAGONAL_M or side < FOOTPRINT_SIDE_M:
                     reason = (f"footprint_clearance_breach:front={required['front']:.3f},"
                               f"diagonal={diagonal:.3f},side={side:.3f}")
+                    capture_stop_decision(reason, "forward", final_state)
                     break
                 if front is not None and front <= target_front:
                     reason = f"target_reached:{front:.3f}"
@@ -3731,6 +3904,8 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
     started = time.monotonic()
     reason = "turn_timeout"
     trace = []
+    guard = None
+    action = "turnleft" if turn == "left" else "turnright"
 
     with motion_lock:
         initial = snapshot()
@@ -3751,12 +3926,12 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
                     "status": initial, "trace_tail": []}
         if min(required.values()) < RECOVERY_TURN_START_M:
             nearest = min(required.values())
+            reason = f"turn_start_clearance_rejected:{nearest:.3f}m<{RECOVERY_TURN_START_M:.3f}m"
+            guard = capture_stop_decision(reason, action, initial)
             return {"ok": False, "mode": "guarded_slam_turn",
-                    "reason": f"turn_start_clearance_rejected:{nearest:.3f}m<{RECOVERY_TURN_START_M:.3f}m",
-                    "status": initial, "trace_tail": []}
+                    "reason": reason, "status": initial, "trace_tail": [], "stop_provenance": [guard]}
 
         start_yaw = float(pose["yaw"])
-        action = "turnleft" if turn == "left" else "turnright"
         window_started = started
         window_start_progress = 0.0
         try:
@@ -3771,22 +3946,27 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
                 final_state = snapshot()
                 if not scan_ok(final_state):
                     reason = "scan_stale_during_turn"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 if not slam_ok(final_state):
                     reason = "slam_invalid_during_turn"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 required_sectors = sector_values(
                     final_state, ("front", "front_left", "front_right", "left", "right", "rear"))
                 if required_sectors is None:
                     reason = "lidar_sector_missing_during_turn"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 nearest = min(required_sectors.values())
                 if nearest < RECOVERY_TURN_SWEEP_M:
                     reason = f"clearance_too_close:{nearest:.3f}"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 pose = final_state.get("pose") or {}
                 if pose.get("yaw") is None:
                     reason = "slam_pose_missing_during_turn"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 yaw = float(pose["yaw"])
                 directed_delta = (yaw - start_yaw) if turn == "left" else (start_yaw - yaw)
@@ -3802,23 +3982,29 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
                     break
                 if progress <= -TURN_WRONG_DIRECTION_ABORT_RAD:
                     reason = f"wrong_direction:{math.degrees(progress):.1f}deg"
+                    guard = capture_stop_decision(reason, action, final_state)
                     break
                 if elapsed - window_started >= TURN_PROGRESS_WINDOW_S:
                     window_delta = max(0.0, progress - window_start_progress)
                     if window_delta < TURN_PROGRESS_MIN_RAD:
                         reason = f"turn_no_progress_in_window:{math.degrees(window_delta):.1f}deg"
+                        guard = capture_stop_decision(reason, action, final_state)
                         break
                     window_started = elapsed
                     window_start_progress = progress
                 time.sleep(poll_interval)
-        except AppPacketCollisionVeto:
+        except AppPacketCollisionVeto as veto:
             reason = "app_packet_collision_veto"
+            guard = veto.provenance
         except Exception as exc:
             reason = "exception:" + repr(exc)
             with state_lock:
                 state["last_error"] = repr(exc)
         finally:
-            stop_burst(3)
+            if guard is None:
+                stop_burst(3)
+            else:
+                observed_stop_burst(3, extra=(guard,))
 
     # Confirm the stopped pose over three fresh samples; a single snapshot can
     # catch gait sway or a delayed SLAM update and is not a settled measurement.
@@ -3854,6 +4040,10 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
     final_progress_degrees = None
     if len(settled_yaws) == TURN_SETTLE_SAMPLES:
         settled_yaw = settled_yaws[-1]
+        if (guard is not None and final_state.get("moving") is not True and guard["stop_error"] is None
+                and (guard["lease_id"] is None or final_state.get("motion_lease_id") == guard["lease_id"])):
+            guard["settled_yaw"] = settled_yaw
+            guard["settled_pose"] = pose_provenance(final_state)
         directed_settled_delta = (
             settled_yaw - start_yaw if turn == "left" else start_yaw - settled_yaw
         )
@@ -3879,6 +4069,7 @@ def guarded_slam_turn(turn="left", degrees=90.0, max_duration=MARK_TURN_TIMEOUT_
               "settled_sample_count": len(settled_yaws), "settled_error": settle_error,
               "reason": reason, "elapsed_s": round(time.monotonic() - started, 2),
               "trace_tail": trace[-60:], "status": final_state,
+              "stop_provenance": [] if guard is None else [guard],
               "control": "single_continuous_in_place_turn"}
     last_run = result
     remember("guarded_slam_turn_done", turn=turn, target_degrees=degrees,

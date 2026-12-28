@@ -81,6 +81,33 @@ POST /stop
 
 A redundant `/stop` after every physical routine is intentional.
 
+### Stop provenance (host-verified source)
+
+Mission readback and owned motion results can include `stop_provenance`; STOP
+bursts also emit matching entries in `/events`. These records are diagnostic
+only and do not change the terminal cause or certify a physical stop.
+
+- `boot_id`, `mission_id`, `lease_id`, `command`, `scan_id`, and `sectors`
+  refer to the decision, not a scan taken after stopping. `scan_id` is the
+  bridge scan count within that boot. `scan.sector_min_beams` retains at most
+  one original ray per sector, with its index, angle in degrees in the scan
+  frame, and range in meters. A minimum is not proof of contact or of what
+  reflected the beam. A cancellation without a guard sample has no scan ID.
+- `stop_decision_yaw` and `settled_yaw` are separate yaw estimates in radians.
+  The latter is only filled by the existing guarded-turn settling check. Pose
+  evidence distinguishes a ROS TF header stamp, local acceptance time only,
+  and missing timestamp provenance. A TF stamp is not a scan-to-pose sync guarantee.
+- `timing` uses the bridge monotonic clock in seconds. `pre_gate_s` is the
+  start of the dispatch's gate sequence, `last_gate_s` is its latest gate,
+  and `pre_write_s` is the most recent attempted write (or the boundary of
+  an opaque SDK call). `stop_first_attempt_s` is the first STOP backend call,
+  not receipt by the robot. Missing samples are `null`; later cleanup does
+  not overwrite the recorded stop timing.
+- `bytes_possibly_written` concerns the recorded motion dispatch, not STOP.
+  `true` includes a prior packet, partial write, in-flight send or opaque SDK
+  call; `false` means that no write was observed or left ambiguous. It is
+  `null` when there is no dispatch sample.
+
 ## Bounded primitive movement
 
 ```text

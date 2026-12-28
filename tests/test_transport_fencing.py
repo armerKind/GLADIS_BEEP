@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -301,11 +302,14 @@ class TransportFencingTests(unittest.TestCase):
         original_guard = bridge.app_packet_guard
         for stage, behavior, expected in (
             ("recv", "block", []),
+            ("mode", "block", []),
+            ("mode", "partial", [b"$0"]),
             ("motion", "block", [bridge.pkt(0x0F, [1])]),
             ("motion", "partial", [bridge.pkt(0x0F, [1]), b"$0"]),
         ):
             with self.subTest(stage=stage, behavior=behavior):
                 self.status["sectors"]["left"] = 2.0
+                self.status.update(scan_count=100, scan_provenance=None)
                 self.lease = bridge.MotionLease("transport-" + behavior + stage, "offline", time.monotonic() + 60)
                 self.mission.update(lease=self.lease, lease_id=self.lease.lease_id, finished_at=None)
                 bridge._active_motion_lease = self.lease
@@ -324,12 +328,23 @@ class TransportFencingTests(unittest.TestCase):
 
                 with patch.object(bridge, "app_packet_guard", side_effect=hold_veto):
                     worker = self.start(stage, behavior)
-                    self.status["sectors"]["left"] = 0.087
+                    # The 0.035 m ray is valid for the guard, but excluded from
+                    # the legacy downsampled occupancy scan (floor 0.04 m).
+                    beam = SimpleNamespace(angle_min=0.0, angle_increment=bridge.math.pi/4,
+                        ranges=[2.0]*2 + [0.035] + [2.0]*5, range_max=12.0,
+                        header=SimpleNamespace(frame_id="laser", stamp=SimpleNamespace(sec=3, nanosec=4)))
+                    with patch.dict(bridge.state, scan_count=100):
+                        bridge.scan_callback(beam)
+                        self.status.update(scan_count=bridge.state["scan_count"],
+                                           sectors=bridge.state["sectors"],
+                                           scan_provenance=bridge.state["scan_provenance"])
                     self.rig.release.set()
                     replies = []
                     cancel = threading.Thread(target=cancel_over_loopback, args=(replies,), daemon=True)
                     try:
                         self.assertTrue(observed.wait(1), "live veto was not observed")
+                        self.status.update(scan_count=102, sectors={**self.status["sectors"], "left": 2.0},
+                                           scan_provenance=None)
                         cancel.start()
                         self.workers.append(cancel)
                         self.assertTrue(self.lease.cancel_event.wait(1), "cancel did not latch")
@@ -348,6 +363,70 @@ class TransportFencingTests(unittest.TestCase):
                 self.assertEqual(self.mission["primitive_reason"], "app_packet_collision_veto")
                 self.assertTrue(self.mission["stop_confirmed"])
                 self.assertIsNotNone(self.mission["release_id"])
+                veto, = [e for e in self.mission["stop_provenance"] if e["reason"] == "app_packet_collision_veto"]
+                cancel_record, = [e for e in self.mission["stop_provenance"] if e["kind"] == "cancel"]
+                self.assertIs(cancel_record["bytes_possibly_written"], bool(expected))
+                self.assertIsNone(cancel_record["scan_id"])  # Cancel did not consult a LiDAR sample.
+                self.assertIsNone(cancel_record["sectors"])
+                self.assertEqual(bridge.mission_snapshot()["stop_provenance"], self.mission["stop_provenance"])
+                self.assertEqual((veto["scan_id"], veto["sectors"]["left"]), (101, 0.035))
+                self.assertEqual(veto["scan"]["stamp_ros_ns"], 3_000_000_004)
+                self.assertEqual(veto["scan"]["sector_min_beams"]["left"],
+                                 {"index": 2, "angle_deg": 90.0, "range_m": 0.035})
+                self.assertEqual(veto["lease_id"], self.lease.lease_id)
+                self.assertEqual(veto["mission_id"], self.mission["id"])
+                self.assertEqual(veto["command"], "forward")
+                self.assertIs(veto["bytes_possibly_written"], bool(expected))
+                timing = veto["timing"]
+                self.assertLessEqual(timing["pre_gate_s"], timing["stop_decision_s"])
+                if stage != "recv":
+                    self.assertLessEqual(timing["pre_gate_s"], timing["pre_write_s"])
+                    self.assertLessEqual(timing["pre_write_s"], timing["stop_decision_s"])
+                else:
+                    self.assertIsNone(timing["pre_write_s"])
+                self.assertLessEqual(timing["stop_decision_s"], timing["stop_started_s"])
+                self.assertLessEqual(timing["stop_started_s"], timing["stop_first_attempt_s"])
+                self.assertLessEqual(timing["stop_first_attempt_s"], timing["stop_completed_s"])
+                self.assertIsNone(veto["settled_yaw"])
+
+    def test_in_motion_side_guard_reaches_first_stop_without_extra_sample_or_wait(self):
+        # Exercise the real mission and streaming supervisor, not a second
+        # packet veto: the breach is visible only after motion's last write.
+        self.rig = SocketRig()
+        clear = {**self.status, "scan_count": 41}
+        close = {**clear, "scan_count": 42, "sectors": {**clear["sectors"], "left": 0.11}}
+        start = time.monotonic()
+        elapsed = [0.0]
+        sleeps = []
+        tripped = [False]
+        stop_at = []
+        def clock_sleep(s):
+            sleeps.append(s)
+            elapsed[0] += s
+        def sample(*_args, **_kwargs):
+            if not tripped[0] and bridge.state["moving"]:
+                tripped[0] = True
+                return close
+            return clear
+        original_app_send = bridge.app_send
+        def send(action, step=None):
+            if action == "stop" and not stop_at:
+                self.assertTrue(tripped[0])
+                stop_at.append((start + elapsed[0], len(sleeps)))
+            return original_app_send(action, step)
+        clock = SimpleNamespace(monotonic=lambda: start + elapsed[0], time=lambda: 10_000.0 + elapsed[0],
+                                sleep=clock_sleep)
+        # Keep fake time advancing through the outer deadline after guard recovery.
+        self.mission["duration_s"] = 0.15
+        with patch.object(bridge, "time", clock), patch.object(bridge, "snapshot", side_effect=sample), \
+                patch.object(bridge, "app_send", side_effect=send):
+            bridge._autonomous_mission_worker(self.mission, self.lease, {"save": False})
+        hit, = [e for e in self.mission["stop_provenance"]
+                if e["reason"] == "forward_footprint_breach"]
+        self.assertEqual((hit["scan_id"], hit["sectors"]["left"]), (42, 0.11))
+        self.assertIs(hit["bytes_possibly_written"], True)
+        self.assertEqual(stop_at, [(hit["timing"]["stop_decision_s"], 0)])
+        self.assertEqual(hit["timing"]["stop_first_attempt_s"], stop_at[0][0])
 
     def test_stale_sensors_after_connect_veto_all_packets(self):
         worker = self.start("connect")

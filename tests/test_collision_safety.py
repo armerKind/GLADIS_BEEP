@@ -151,6 +151,40 @@ class CollisionSafetyTests(unittest.TestCase):
         self.assertEqual(result['reason'], 'clearance_too_close:0.199')
         self.assertFalse(result['ok'])
 
+    def test_turn_preserves_guard_scan_and_separate_settled_pose(self):
+        now = [0.0]
+        clock = SimpleNamespace(time=lambda: 10_000.0 + now[0], monotonic=lambda: now[0],
+                                sleep=lambda delay: now.__setitem__(0, now[0] + delay))
+        clear = dict.fromkeys(('front', 'front_left', 'front_right', 'left', 'right', 'rear'), 1.0)
+        def sample(i, yaw, sectors, moving):
+            return {'scan_seen': True, 'scan_age_s': .01, 'sectors': sectors, 'scan_count': i,
+                    'robot_monotonic_s': now[0], 'moving': moving,
+                    'pose': {'yaw': yaw, 'source': 'guarded_cartographer_slam',
+                             'timestamp_quality': 'ros_tf_header', 'stamp_ros_ns': i},
+                    'slam': {'usable': True, 'pose_valid': True}}
+        stopped = [False]
+        sent = [False]
+        def status():
+            if stopped[0]:
+                return sample(13 + round(now[0]*100), 0.40, clear, False)
+            if sent[0]:
+                return sample(12, 0.21, {**clear, 'left': .11}, True)
+            return sample(11, 0.0, clear, False)
+        with patch.object(bridge, 'time', clock), \
+                patch.object(bridge, 'snapshot', side_effect=status), \
+                patch.object(bridge, 'motor_send', side_effect=lambda *a, **k: sent.__setitem__(0, True)), \
+                patch.object(bridge, 'stop_burst', side_effect=lambda n: stopped.__setitem__(0, True)):
+            result = bridge.guarded_slam_turn(degrees=20, max_duration=1)
+        self.assertEqual(result['reason'], 'clearance_too_close:0.110')
+        guard, = result['stop_provenance']
+        self.assertEqual((guard['scan_id'], guard['sectors']['left']), (12, .11))
+        self.assertEqual((guard['stop_decision_yaw'], guard['settled_yaw']), (.21, .40))
+        self.assertEqual(guard['pose']['timestamp_quality'], 'ros_tf_header')
+        self.assertEqual(guard['pose']['stamp_ros_ns'], 12)
+        self.assertIsNone(guard['scan'])  # Do not backfill a missing exact beam frame.
+        self.assertIsNone(guard['timing']['pre_write_s'])
+        self.assertIsNone(guard['timing']['stop_first_attempt_s'])  # The STOP transport was mocked.
+
     def test_live_walk_stops_curve_before_early_in_place_pivot(self):
         initial = {'front': .729, 'front_left': .741, 'front_right': 1.179,
                    'left': .562, 'right': 1.78, 'rear': .75}
