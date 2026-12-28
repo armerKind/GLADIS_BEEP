@@ -6,6 +6,7 @@ latest validated EventJournal evidence. Only StrategicOwner admits a goal.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -52,6 +53,14 @@ class AdapterOutcome:
     motor_authority: bool = field(default=False, init=False)
 
 
+@dataclass(frozen=True, eq=False)
+class ModelRequest:
+    window: ModelWindow
+    evidence: dict
+    context: dict
+    owner: tuple
+
+
 class StrategicModelSession:
     """Serial inference with newest-only pending window; no model execution policy.
 
@@ -74,7 +83,7 @@ class StrategicModelSession:
         self.places_source = places_source or (lambda: [])
         self.owner = StrategicOwner(session)
         self._lock = threading.RLock()
-        self._in_flight = False
+        self._in_flight: ModelRequest | None = None
         # Restored world windows are already consumed even though pending model
         # requests are deliberately not persisted across process restarts.
         self._highest_sequence = session.world.sequence
@@ -136,17 +145,15 @@ class StrategicModelSession:
             raise AdapterError('strategic memory exceeds 64 KiB')
         return json.loads(encoded)
 
-    def run_one(self, *, now_robot: Callable[[], float],
-                current_map: Callable[[], tuple[int, int | None]]) -> AdapterOutcome:
+    def begin_request(self, *, current_map) -> ModelRequest | AdapterOutcome:
+        """Writer-side ticket and prompt. The provider only receives a copy of the prompt."""
         with self._lock:
-            if self._in_flight:
+            if self._in_flight is not None:
                 return AdapterOutcome('busy', self.session.strategy['goal_revision'])
             if self._pending is None:
                 return AdapterOutcome('idle', self.session.strategy['goal_revision'])
             window, evidence = self._pending
             self._pending = None
-            self._in_flight = True
-        try:
             with self.session._strategy_lock:
                 if current_map() != (window.map_epoch, window.map_revision):
                     return AdapterOutcome('stale', self.session.strategy['goal_revision'])
@@ -158,7 +165,6 @@ class StrategicModelSession:
                     return AdapterOutcome('context_error', self.session.strategy['goal_revision'])
                 # Snapshot the world at actual prompt construction, not when
                 # this window was queued behind a slower inference.
-                world_sequence = self.session.world.sequence
                 context['window'] = dict(sequence=window.sequence,
                     acquired_at_robot=window.acquired_at_robot,
                     map_epoch=window.map_epoch, map_revision=window.map_revision,
@@ -169,28 +175,61 @@ class StrategicModelSession:
                                  acquired_at_robot=evidence[i]['acquired_at_robot'],
                                  timestamp_quality=evidence[i]['timestamp_quality'])
                             for i in window.source_event_ids])
+                self._in_flight = ModelRequest(window, evidence, context, self._owner_identity())
+                return self._in_flight
+
+    def _owner_identity(self) -> tuple:
+        return (self.session.boot_id, self.session.mission_id, self.session.execution['lease_id'],
+                len(self.session.execution['lease_history']))
+
+    def clear_pending(self):
+        with self._lock:
+            self._pending = None
+
+    def complete_request(self, request: ModelRequest, raw, *, now_robot, current_map,
+                         discard: str | None = None, strict_owner=True) -> AdapterOutcome:
+        """Consume exactly once; only the canonical writer calls this in live mode."""
+        with self._lock, self.session._strategy_lock:
+            def result(status):
+                return AdapterOutcome(status, self.session.strategy['goal_revision'])
+
+            if request is not self._in_flight:
+                return result('duplicate')
+            self._in_flight = None
+            if discard is not None:
+                return result(discard)
+            if self._pending is not None:
+                return result('superseded')
+            window, evidence = request.window, request.evidence
             try:
-                raw = self.provider(context)
-            except Exception:
-                return AdapterOutcome('model_error', self.session.strategy['goal_revision'])
-            if raw is None:
-                return AdapterOutcome('no_proposal', self.session.strategy['goal_revision'])
-            with self._lock:
-                if self._pending is not None:
-                    return AdapterOutcome('superseded', self.session.strategy['goal_revision'])
-                with self.session._strategy_lock:
-                    try:
-                        if (self.session.world.sequence != world_sequence or
-                                current_map() != (window.map_epoch, window.map_revision)
-                                or self._evidence(window) != evidence):
-                            return AdapterOutcome('stale', self.session.strategy['goal_revision'])
-                        candidate = GoalProposal.from_dict(raw)
-                        self.owner.submit(candidate, now_robot=now_robot(),
-                            map_epoch=window.map_epoch, map_revision=window.map_revision,
-                            known_event_ids=frozenset(evidence))
-                    except (AdapterError, StrategyError, ValueError, TypeError):
-                        return AdapterOutcome('rejected', self.session.strategy['goal_revision'])
-                    return AdapterOutcome('admitted', self.session.strategy['goal_revision'])
-        finally:
-            with self._lock:
-                self._in_flight = False
+                if ((strict_owner and self._owner_identity() != request.owner) or
+                        self.session.world.sequence != request.context['world']['sequence'] or
+                        self.session.strategy['goal_revision'] != request.context['goal_revision'] or
+                        current_map() != (window.map_epoch, window.map_revision) or self._evidence(window) != evidence):
+                    return result('stale')
+                if raw is None:
+                    return result('no_proposal')
+                candidate = GoalProposal.from_dict(raw)
+                if candidate.proposal_id in self.session.strategy['proposal_ids']:
+                    return result('duplicate')
+                self.owner.submit(candidate, now_robot=now_robot(),
+                    map_epoch=window.map_epoch, map_revision=window.map_revision,
+                    known_event_ids=frozenset(evidence))
+            except (AdapterError, StrategyError, ValueError, TypeError):
+                return result('rejected')
+            return result('admitted')
+
+    def run_one(self, *, now_robot: Callable[[], float],
+                current_map: Callable[[], tuple[int, int | None]]) -> AdapterOutcome:
+        request = self.begin_request(current_map=current_map)
+        if isinstance(request, AdapterOutcome):
+            return request
+        try:
+            raw = self.provider(deepcopy(request.context))
+        except Exception:
+            return self.complete_request(request, None, now_robot=now_robot, current_map=current_map,
+                                         discard='model_error')
+        # Legacy offline replay intentionally permits historical same-session
+        # journal evidence. Live completion uses the default exact-owner fence.
+        return self.complete_request(request, raw, now_robot=now_robot, current_map=current_map,
+                                     strict_owner=False)

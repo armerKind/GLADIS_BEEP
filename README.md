@@ -118,13 +118,27 @@ scripts/probe_bridge_perception.py       # Probe camera, microphone, API latency
 scripts/run_moving_eyes.py               # Continuous 4/6/9-frame moving vision → shadow AgentSession
 scripts/run_beep_explore.py              # One bounded coverage mission + parallel moving eyes
 scripts/run_beep_autonomy.py             # Offline observe-only supervisor replay
-scripts/run_beep_life_loop.py            # Shadow default; explicit supervised one-shot wave opt-in
+scripts/run_beep_life_loop.py            # Fixture replay, read-only observation, or supervised one-shot wave
 scripts/replay_goal_coordinator.py       # Offline goal-coordinator replay over recorded packets
 scripts/install_systemd_service.py       # Install the bridge systemd service
 scripts/save_slam_map.sh                 # Pi-side Cartographer exporter
 ```
 
 Offline LifeLoop replay (default): `python scripts/run_beep_life_loop.py --output-root /path/to/local/trace-dir`. It uses saved synthetic events, persists a session/policy checkpoint across a simulated restart, and never connects to BEEP. The initial proposal policy permits only wave_hand/pray/stretch; one explicit `--supervised-wave` mode adds a **single operator-confirmed** wave, greeting audio, and stand recovery under fresh stationary admission. No automatic physical LifeLoop dispatch exists. A software stand receipt cannot replace the nearby observer's physical check.
+
+`--live-observe-only --bridge-url <origin> --output-root <directory> --no-cloud-vision`
+selects the host's passive observer (host-tested, not commissioned on BEEP).
+It polls `GET /mission`, journals bounded LiDAR summaries, and can attach to
+an independently started local mission without steering or cancelling it.
+It never starts motion, plays audio, or uses a configured camera/model on the
+CLI. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
+restore the same boot-bound session; do not share it with fixture or moving-eyes
+output. Only the canonical `ObserveOnlySupervisor` writes observations and the
+`CombinedCheckpoint` pair. If ownership, boot/map identity, or the journal and
+checkpoint disagree, the observer exits in `hold_unverified` and leaves the files
+for review. A receipt permits the observer to clear a software binding; it is
+not a claim of physical stop or safety certification. See
+[the live observe contract](docs/live_observe_only.md) for injected producers and restart behavior.
 
 Hackathon privacy preparation: [local lens-occlusion gate, one-way `--no-cloud-vision` switch, and Ditzingen host memory bank](docs/vision_privacy.md). This is host-tested source, not a deployed or physically rehearsed camera-cap response.
 

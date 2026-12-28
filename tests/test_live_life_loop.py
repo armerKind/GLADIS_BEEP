@@ -1,0 +1,363 @@
+"""Deterministic host replay using the real supervisor, strategy, and durable files."""
+from concurrent.futures import Future
+from copy import deepcopy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from beep_agent.events import EventEnvelope
+from beep_agent.live_life_loop import LiveLifeLoop, ProducerFactories, ReadOnlyBridge
+from beep_agent.observe_supervisor import ObserveOnlySupervisor
+from scripts import run_beep_life_loop
+
+FIXTURE = Path(__file__).parent / 'fixtures' / 'cap_confirmation_window0.json'
+PERCEPTION = json.loads(FIXTURE.read_text())['response']
+
+
+def proposal(prompt, identifier):
+    win = prompt['window']
+    at = win['acquired_at_robot']
+    return dict(schema_version=1, proposal_id=identifier, session_id=prompt['session_id'],
+        boot_id=prompt['boot_id'], map_epoch=win['map_epoch'], map_revision=win['map_revision'],
+        base_goal_revision=prompt['goal_revision'], observed_world_sequence=prompt['world']['sequence'],
+        goal_name='explore', target_track_id=None, issued_at_robot=at, expires_at_robot=at + 8.,
+        source_event_ids=win['source_event_ids'], reason='Explore advisory only, no motor authority.')
+
+
+class FakeBridge:
+    def __init__(self):
+        self.now, self.scan = 1., 0
+        self.boot, self.revision = 'b', 3
+        self.mission, self.lease = None, None
+        self.paths = []
+
+    def set_owner(self, key):
+        self.lease = 'l-' + key
+        self.mission = dict(id='m-' + key, lease_id=self.lease, state='running',
+                            semantic_execution_enabled=False, motor_authority=False)
+
+    def release(self, *, receipt='r-a', verified=True):
+        self.lease = None
+        self.mission.update(state='failed', finished_at=100., release_id=receipt, stop_confirmed=verified)
+
+    def __call__(self, request, *, timeout):
+        path = urlsplit(request.full_url).path
+        if request.get_method() != 'GET' or request.data is not None or path not in {'/mission', '/frame.jpg'}:
+            raise AssertionError('observer attempted an HTTP write or unsupported read')
+        self.paths.append(path)
+        if path == '/frame.jpg':
+            raise TimeoutError('synthetic camera timeout')
+        self.scan += 1
+        status = dict(boot_id=self.boot, robot_monotonic_s=self.now, scan_seen=True, scan_count=self.scan,
+            scan_age_s=.02, motion_lease_id=self.lease, moving=self.lease is not None,
+            semantic_execution_enabled=False, fall_suspected=False,
+            sectors=dict.fromkeys(('front', 'front_left', 'front_right', 'left', 'right', 'rear'), 1.),
+            slam=dict(map_epoch=2, map_revision=self.revision, map_revision_status='verified',
+                      map_snapshot_id=f'grid-{self.scan}', pose_valid=True, usable=True))
+        return io.BytesIO(json.dumps(dict(mission=self.mission, status=status)).encode())
+
+
+class ManualJobs:
+    """Provider threads are controlled independently of the fake robot/host clock."""
+    def __init__(self):
+        self.jobs = []
+
+    def submit(self, worker, *args):
+        future = Future()
+        future.set_running_or_notify_cancel()
+        self.jobs.append((future, worker, args))
+        return future
+
+    def job(self, lane):
+        unfinished = [job for job in self.jobs if bool(job[2]) == (lane == 'model') and not job[0].done()]
+        if len(unfinished) != 1:
+            raise AssertionError((lane, len(unfinished)))
+        return unfinished[0]
+
+    def camera(self, value=PERCEPTION):
+        self.job('camera')[0].set_result(deepcopy(value))
+
+    def model(self, identifier):
+        future, _, (prompt,) = self.job('model')
+        body = proposal(prompt, identifier)
+        future.set_result(body)
+        return body
+
+
+class LiveLifeLoopTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bridge = FakeBridge()
+        self.transport = ReadOnlyBridge('http://fake.invalid', open_request=self.bridge)
+        self.jobs = ManualJobs()
+        self.factories = ProducerFactories(camera=lambda jpeg: jpeg, strategy=lambda: lambda prompt: None)
+
+    def build(self, *, vision=False, factories=None):
+        loop = LiveLifeLoop(self.root, self.transport, no_cloud_vision=not vision,
+            clock=lambda: self.bridge.now, submit=self.jobs.submit, factories=factories or self.factories)
+        self.addCleanup(loop.close)
+        return loop
+
+    def tick(self, loop, *, delta=.5, **kwargs):
+        self.bridge.now += delta
+        return loop.poll(**kwargs)
+
+    def speech(self, loop, id='speech:one'):
+        ctx = loop.supervisor.context
+        return loop._event(ctx, 'speech_evidence', 'audio', id, {'consented': True})
+
+    def check_phase(self, loop, phase, **kwargs):
+        report = self.tick(loop, **kwargs)
+        self.assertEqual(report['phase'], phase, report)
+        self.assertFalse(report['motor_authority'])
+        self.assertFalse(report['dispatch_performed'])
+        return report
+
+    def test_exact_handoffs_late_and_duplicate_replies_and_process_restore(self):
+        loop = self.build(vision=True)
+        first = self.check_phase(loop, 'stationary_observe')
+        sid = first['session_id']
+        self.assertIsInstance(loop.supervisor, ObserveOnlySupervisor)
+        self.assertIs(loop.supervisor.checkpoint, loop.checkpoint)
+        self.assertIs(loop.supervisor.model.journal, loop.journal)
+        self.assertIs(loop.supervisor.coordinator.session, loop.supervisor.session)
+        # A concurrent observer is stopped at the writer fence, before HTTP.
+        previous_reads = len(self.bridge.paths)
+        other = self.build(vision=True)
+        self.assertEqual(other.poll()['hold_reason'], 'canonical_writer_busy')
+        self.assertEqual(len(self.bridge.paths), previous_reads)
+        other.close()
+
+        self.jobs.camera()
+        self.check_phase(loop, 'stationary_observe')
+        self.jobs.model('global-goal')
+        report = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual((report['goal'], report['goal_revision']), ('explore', 1))
+        old_speech = self.speech(loop, 'speech:before-A')
+        self.bridge.set_owner('a')
+        self.check_phase(loop, 'attached_observe')
+        self.jobs.camera()  # in-flight stationary result, inadmissible on A
+        self.check_phase(loop, 'attached_observe')
+        self.jobs.camera()
+        self.check_phase(loop, 'attached_observe')
+        self.jobs.model('global-goal')  # duplicate proposal id, never submitted
+        with patch.object(loop.supervisor.model.owner, 'submit', wraps=loop.supervisor.model.owner.submit) as submit:
+            report = self.check_phase(loop, 'attached_observe')
+            submit.assert_not_called()
+        self.assertEqual(report['producer_outcomes']['model_duplicate'], 1)
+
+        self.jobs.camera()
+        self.check_phase(loop, 'attached_observe')
+        late = self.jobs.job('model')
+        # Exact owner but between lease removal and terminal publication.
+        self.bridge.lease = None
+        awaiting = self.check_phase(loop, 'awaiting_release')
+        self.assertEqual(awaiting['lease_id'], 'l-a')
+        loop.close()
+        loop = self.build(vision=True)  # awaiting_release survives process restore
+        self.check_phase(loop, 'awaiting_release')
+        self.bridge.release()
+        report = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual((report['session_id'], report['goal_revision'], report['lease_id']), (sid, 1, None))
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], ['r-a'])
+        # Old process returns after receipt; its worker cannot mutate durable state.
+        late[0].set_result(proposal(late[2][0], 'late-a'))
+        self.check_phase(loop, 'stationary_observe', speech=old_speech)
+        speech = self.speech(loop)
+        self.check_phase(loop, 'stationary_observe', speech=speech)
+        records = loop.journal.replay()
+        self.assertNotIn(old_speech.event_id, {r.event_id for r in records})
+        observed_speech, = [r for r in records if r.source == 'audio']
+        self.assertEqual((observed_speech.mission_id, observed_speech.lease_id), (None, None))
+        self.assertEqual(observed_speech.payload, {'consented': True})
+        self.bridge.set_owner('b')
+        report = self.check_phase(loop, 'attached_observe')
+        loop.close()
+        loop = self.build()
+        report = self.check_phase(loop, 'attached_observe')
+        self.assertEqual((report['session_id'], report['goal_revision'], report['lease_id']), (sid, 1, 'l-b'))
+        self.bridge.release(receipt='r-b')
+        self.check_phase(loop, 'awaiting_release')
+        self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], ['r-a', 'r-b'])
+        self.assertEqual(set(self.bridge.paths), {'/mission'})
+
+    def test_slow_provider_latest_window_wins_and_camera_json_faults_do_not_own_cadence(self):
+        self.bridge.set_owner('a')
+        loop = self.build(vision=True)
+        self.check_phase(loop, 'attached_observe')
+        self.jobs.camera()
+        self.check_phase(loop, 'attached_observe')
+        slow = self.jobs.job('model')
+        for i in range(20):
+            future, worker, _ = self.jobs.job('camera')
+            if i == 2:
+                with self.assertRaises(TimeoutError) as timeout:
+                    worker()
+                future.set_exception(timeout.exception)
+            elif i == 3:
+                future.set_result('{invalid json')
+            else:
+                self.jobs.camera()
+            report = self.check_phase(loop, 'attached_observe')
+            self.assertIs(self.jobs.job('model')[0], slow[0])
+            self.assertGreaterEqual(report['observations'], report['polls'])
+            self.assertEqual(report['goal_revision'], 0)
+        self.assertEqual(self.bridge.now, 12.)  # exactly 10 s since model launch
+        self.assertEqual(report['producer_outcomes']['camera_timeout'], 1)
+        self.assertEqual(report['producer_outcomes']['camera_error'], 1)
+        self.assertEqual(report['producer_outcomes']['model_timeout'], 1)
+        slow[0].set_result(proposal(slow[2][0], 'expired-a'))
+        self.check_phase(loop, 'attached_observe')
+        latest = self.jobs.job('model')
+        self.assertEqual(latest[2][0]['window']['source_event_ids'],
+                         [loop.supervisor.session.world.last_packet_id])
+        latest[0].set_result('{invalid model json')
+        report = self.check_phase(loop, 'attached_observe')
+        self.assertEqual(report['producer_outcomes']['model_error'], 1)
+        self.assertEqual(report['producer_outcomes']['model_stale'], 1)
+        self.assertEqual(report['goal_revision'], 0)
+        self.assertEqual(self.bridge.paths.count('/mission'), report['polls'])
+
+    def test_active_late_reply_is_fenced_before_mutation_after_owner_transition(self):
+        loop = self.build(vision=True)
+        self.bridge.set_owner('a')
+        self.check_phase(loop, 'attached_observe')
+        self.jobs.camera()
+        self.check_phase(loop, 'attached_observe')
+        self.bridge.release()
+        self.check_phase(loop, 'awaiting_release')
+        self.check_phase(loop, 'stationary_observe')
+        self.jobs.model('stale-a')
+        with patch.object(loop.supervisor.model.owner, 'submit', wraps=loop.supervisor.model.owner.submit) as submit:
+            report = self.check_phase(loop, 'stationary_observe')
+            submit.assert_not_called()
+        self.assertEqual(report['producer_outcomes']['model_stale'], 1)
+        self.assertEqual(report['goal_revision'], 0)
+
+    def test_journal_and_checkpoint_ahead_are_not_repaired(self):
+        for ahead in ('journal', 'checkpoint'):
+            with self.subTest(ahead=ahead), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                loop = self.build()
+                self.check_phase(loop, 'stationary_observe')
+                file = loop.journal.path
+                if ahead == 'journal':
+                    ctx = loop.supervisor.context
+                    extra = loop._event(ctx, 'lidar_observation', 'lidar', 'injected-crash-tail', {})
+                    loop.journal.append(extra)
+                else:
+                    file.unlink()
+                before = loop.checkpoint.path.read_bytes()
+                journal_before = file.read_bytes() if file.exists() else None
+                loop.close()
+                restored = self.build()
+                self.check_phase(restored, 'hold_unverified')
+                self.assertEqual(restored.checkpoint.path.read_bytes(), before)
+                self.assertEqual(file.read_bytes() if file.exists() else None, journal_before)
+                restored.close()
+
+    def test_unverified_owner_map_boot_and_release_latch_hold(self):
+        for fault in ('owner', 'map', 'boot', 'release', 'missing_owner'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                self.root, self.bridge = Path(root), FakeBridge()
+                self.transport = ReadOnlyBridge('http://fake.invalid', open_request=self.bridge)
+                self.bridge.set_owner('a')
+                loop = self.build()
+                self.check_phase(loop, 'attached_observe')
+                saved = loop.checkpoint.path.read_bytes()
+                journal = loop.journal.path.read_bytes()
+                if fault == 'owner':
+                    self.bridge.set_owner('replacement')
+                elif fault == 'map':
+                    self.bridge.revision += 1
+                elif fault == 'boot':
+                    self.bridge.boot = 'other-boot'
+                elif fault == 'missing_owner':
+                    self.bridge.lease = self.bridge.mission = None
+                else:
+                    self.bridge.release(verified=False)
+                self.check_phase(loop, 'hold_unverified')
+                self.assertEqual(loop.supervisor.session.execution['lease_id'], 'l-a')
+                self.assertEqual(loop.checkpoint.path.read_bytes(), saved)
+                self.assertEqual(loop.journal.path.read_bytes(), journal)
+                self.bridge.set_owner('a')
+                self.check_phase(loop, 'hold_unverified')
+                loop.close()
+
+    def test_receipt_replacement_during_awaiting_release_is_rejected_after_restore(self):
+        loop = self.build()
+        self.bridge.set_owner('a')
+        self.check_phase(loop, 'attached_observe')
+        self.bridge.release(receipt='exact-r-a')
+        self.check_phase(loop, 'awaiting_release')
+        loop.close()
+        loop = self.build()
+        self.bridge.release(receipt='other-release-id')
+        report = self.check_phase(loop, 'hold_unverified')
+        self.assertEqual((report['hold_reason'], report['lease_id']), ('release_receipt_changed', 'l-a'))
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], [])
+
+    def test_interrupted_commit_leaves_unrepaired_tail_and_does_not_restart_gait(self):
+        loop = self.build()
+        self.bridge.set_owner('a')
+        self.check_phase(loop, 'attached_observe')
+        with patch.object(loop.checkpoint, 'save', side_effect=OSError('synthetic disk failure')):
+            self.check_phase(loop, 'hold_unverified')
+        before = loop.checkpoint.path.read_bytes(), loop.journal.path.read_bytes()
+        loop.close()
+        loop = self.build()
+        self.check_phase(loop, 'hold_unverified')
+        self.assertEqual((loop.checkpoint.path.read_bytes(), loop.journal.path.read_bytes()), before)
+        self.assertEqual(self.bridge.lease, 'l-a')
+        self.assertEqual(self.bridge.paths, ['/mission'] * 3)
+
+    def test_latch_skips_vision_factories_and_cli_only_reads(self):
+        def forbidden(*args):
+            self.fail('disabled vision factory was entered')
+        factories = ProducerFactories(camera=forbidden, vision_strategy=forbidden)
+        loop = self.build(factories=factories)
+        self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(loop.outcomes, {})
+        loop.close()
+        seen = io.StringIO()
+        with (patch('beep_agent.live_life_loop.build_opener', return_value=type('Opener', (), {'open': staticmethod(self.bridge)})()),
+              patch.object(sys, 'argv', ['run_beep_life_loop.py', '--live-observe-only', '--no-cloud-vision',
+                  '--output-root', str(self.root), '--bridge-url', 'http://fake.invalid', '--max-polls', '1']),
+              redirect_stdout(seen)):
+            run_beep_life_loop.main()
+        self.assertEqual(json.loads(seen.getvalue())['http_permission'], 'read_only')
+        self.assertEqual(self.bridge.paths, ['/mission', '/mission'])
+        for path in ('/mission/start', '/mission/cancel', '/mission/bias', '/action', '/posture', '/audio/play'):
+            with self.assertRaises(ValueError):
+                self.transport._read(path, 10)
+
+    def test_real_worker_cannot_block_writer_while_provider_waits(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def camera():
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return PERCEPTION
+        loop = LiveLifeLoop(self.root, self.transport, no_cloud_vision=False,
+                            factories=ProducerFactories(camera=lambda _: camera))
+        self.addCleanup(loop.close)
+        self.bridge.set_owner('a')
+        self.check_phase(loop, 'attached_observe')
+        self.assertTrue(entered.wait(2.))
+        for _ in range(5):
+            self.check_phase(loop, 'attached_observe')
+        self.assertEqual(loop.observations, 6)
+        self.assertFalse(release.is_set())
+        self.assertEqual(self.bridge.paths, ['/mission'] * 6)
+        release.set()

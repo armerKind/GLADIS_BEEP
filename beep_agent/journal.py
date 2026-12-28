@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 import threading
@@ -23,6 +24,15 @@ class EventJournal:
         self._offset = 0
         self._ctime_ns: int | None = None
         self._cache_lock = threading.RLock()
+        self._digest = sha256()
+
+    def seal(self) -> dict:
+        """Checkpoint the validated append-only prefix without replaying on each tick."""
+        with self._cache_lock:
+            self.lookup(())
+            tail = None if not self._index else self._index[next(reversed(self._index))]
+            return dict(count=len(self._index or {}), digest=self._digest.hexdigest(),
+                        tail_time=None if tail is None else tail.received_at_robot)
 
     @staticmethod
     def _parse(text: str) -> list[EventEnvelope]:
@@ -79,10 +89,12 @@ class EventJournal:
         if self._index is None:
             stream.seek(0)
             try:
-                previous = self._parse(stream.read().decode("utf-8"))
+                data = stream.read()
+                previous = self._parse(data.decode("utf-8"))
             except UnicodeDecodeError as exc:
                 raise JournalError("invalid journal encoding") from exc
             self._index = {old.event_id: old for old in previous}
+            self._digest = sha256(data)
         else:
             if identity != self._identity or stat.st_size < self._offset:
                 raise JournalError("journal replaced or truncated; preserve evidence")
@@ -91,12 +103,14 @@ class EventJournal:
             if stat.st_size > self._offset:
                 stream.seek(self._offset)
                 try:
-                    tail = self._parse(stream.read().decode("utf-8"))
+                    data = stream.read()
+                    tail = self._parse(data.decode("utf-8"))
                 except UnicodeDecodeError as exc:
                     raise JournalError("invalid journal encoding") from exc
                 if any(old.event_id in self._index for old in tail):
                     raise JournalError("duplicate event ID in journal tail")
                 self._index.update((old.event_id, old) for old in tail)
+                self._digest.update(data)
         self._identity = identity
         self._offset = stat.st_size
         self._ctime_ns = stat.st_ctime_ns
@@ -125,6 +139,7 @@ class EventJournal:
             if (final.st_dev, final.st_ino) != (self.path.stat().st_dev, self.path.stat().st_ino):
                 raise JournalError("journal path changed during append")
             self._index[event.event_id] = deepcopy(event)
+            self._digest.update(payload)
             self._offset = final.st_size
             self._ctime_ns = final.st_ctime_ns
             if self._offset == len(payload):

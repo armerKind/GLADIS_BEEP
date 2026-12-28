@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shadow fixture replay by default; supervised one-shot wave only by opt-in."""
+"""Fixture replay, passive live observation, or an opt-in one-shot wave."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,8 @@ def main() -> None:
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument('--shadow',action='store_true',help='offline fixture replay (default)')
+    modes.add_argument('--live-observe-only',action='store_true',
+                       help='read-only bridge observer; never controls a mission')
     modes.add_argument('--supervised-wave',action='store_true',
                        help='one operator-triggered wave + audio + stand; never automatic')
     parser.add_argument('--fixture',type=Path,
@@ -25,6 +27,10 @@ def main() -> None:
     parser.add_argument('--split-at',type=int,default=4,
                         help='simulate process restart before this event')
     parser.add_argument('--bridge-url',default=None)
+    parser.add_argument('--poll-interval',type=float,default=.5,
+                        help='live observe interval in seconds')
+    parser.add_argument('--max-polls',type=int,default=None,
+                        help='exit after this many passive live polls (default: continuous)')
     parser.add_argument('--memory-file',type=Path,default=None)
     parser.add_argument('--no-cloud-vision',action='store_true',
                         help='explicit privacy latch; shadow and supervised-wave never use cloud images')
@@ -36,6 +42,33 @@ def main() -> None:
                         help='nearby operator has confirmed stable standing and clear floor')
     parser.add_argument('--gain',type=float,default=3.)
     args=parser.parse_args()
+    if args.live_observe_only:
+        if (not args.bridge_url or not .1 <= args.poll_interval <= 10.
+                or (args.max_polls is not None and args.max_polls < 1)
+                or args.physical_confirmed or args.audio_file or args.memory_file or args.person_id):
+            parser.error('--live-observe-only requires a bridge origin and cannot take speaker or motion options')
+        from beep_agent.live_life_loop import LiveLifeLoop, ReadOnlyBridge
+        import time
+        try:
+            bridge = ReadOnlyBridge(args.bridge_url)
+        except ValueError as exc:
+            parser.error(str(exc))
+        # No camera/model producer is configured on this first CLI seam.
+        # The default is therefore camera/cloud-free even without the flag.
+        with LiveLifeLoop(args.output_root, bridge, no_cloud_vision=args.no_cloud_vision) as loop:
+            try:
+                while True:
+                    started = time.monotonic()
+                    report = loop.poll()
+                    print(json.dumps(report, sort_keys=True), flush=True)
+                    if report['phase'] == 'hold_unverified':
+                        raise SystemExit(1)
+                    if args.max_polls is not None and report['polls'] >= args.max_polls:
+                        break
+                    time.sleep(max(0., args.poll_interval - (time.monotonic() - started)))
+            except KeyboardInterrupt:
+                pass  # Drop the observer only; never stop or resume a mission.
+        return
     if args.supervised_wave:
         if (not args.bridge_url or args.memory_file is None or not args.physical_confirmed
                 or not 0.1 <= args.gain <= 3.):

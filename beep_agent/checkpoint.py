@@ -25,19 +25,59 @@ class CombinedCheckpoint:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.generation = 0
+        self.live = None
+        self._stamp = None
 
-    def _read(self, *, expected_robot_id=None, expected_boot_id=None) -> tuple[int, AgentSession, GoalCoordinator]:
+    def file_stamp(self):
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns
+
+    @staticmethod
+    def _live_state(raw, session):
+        phases = {'stationary_observe', 'attached_observe', 'awaiting_release'}
+        if (not isinstance(raw, dict) or set(raw) != {'phase', 'map_epoch', 'map_revision', 'robot_time', 'journal', 'pending_release_id'}
+                or raw['phase'] not in phases
+                or (raw['phase'] == 'stationary_observe') != (session.execution['lease_id'] is None)
+                or any(type(raw[k]) is not int or raw[k] < 0 for k in ('map_epoch', 'map_revision'))
+                or type(raw['robot_time']) not in (int, float) or not 0 <= raw['robot_time'] < float('inf')):
+            raise CheckpointError('invalid live observation checkpoint')
+        receipt = raw['pending_release_id']
+        if receipt is not None and (raw['phase'] != 'awaiting_release' or
+                not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 256):
+            raise CheckpointError('invalid pending release identity')
+        seal = raw['journal']
+        if (not isinstance(seal, dict) or set(seal) != {'count', 'digest', 'tail_time'}
+                or type(seal['count']) is not int or seal['count'] < session.world.sequence
+                or not isinstance(seal['digest'], str) or len(seal['digest']) != 64
+                or (seal['count'] == 0) != (seal['tail_time'] is None)
+                or (seal['tail_time'] is not None and (type(seal['tail_time']) not in (int, float)
+                    or not 0 <= seal['tail_time'] <= raw['robot_time']))):
+            raise CheckpointError('invalid live journal seal')
+        return raw
+
+    def _read(self, *, expected_robot_id=None, expected_boot_id=None, live=False):
         try:
             raw = json.loads(self.path.read_text(encoding='utf-8'))
             if (not isinstance(raw, dict) or set(raw) !=
-                    {'schema_version', 'generation', 'session', 'coordinator'}
-                    or type(raw['schema_version']) is not int or raw['schema_version'] != 1
+                    ({'schema_version', 'generation', 'session', 'coordinator'} | ({'live'} if live else set()))
+                    or type(raw['schema_version']) is not int or raw['schema_version'] != (2 if live else 1)
                     or type(raw['generation']) is not int or raw['generation'] < 1):
                 raise CheckpointError('invalid combined checkpoint schema')
             session = AgentSession.from_dict(raw['session'],
                 expected_robot_id=expected_robot_id, expected_boot_id=expected_boot_id)
             coordinator = GoalCoordinator.from_dict(session, raw['coordinator'])
-            return raw['generation'], session, coordinator
+            pair = raw['generation'], session, coordinator
+            if live:
+                state = self._live_state(raw['live'], session)
+                if coordinator._bound_map is not None and (
+                        not coordinator._shadow_attached or coordinator._bound_map[1:3] !=
+                        (state['map_epoch'], state['map_revision'])):
+                    raise CheckpointError('live checkpoint bound map disagrees')
+                return pair + (state,)
+            return pair
         except (OSError, ValueError, TypeError, KeyError, AttributeError,
                 SessionIdentityError, CoordinatorError) as exc:
             raise CheckpointError('invalid, missing, or mismatched checkpoint') from exc
@@ -49,22 +89,27 @@ class CombinedCheckpoint:
         return stream
 
     def load(self, *, expected_robot_id: str | None = None,
-             expected_boot_id: str | None = None) -> tuple[AgentSession, GoalCoordinator]:
+             expected_boot_id: str | None = None, live=False) -> tuple[AgentSession, GoalCoordinator]:
         with self._lock():
-            generation, session, coordinator = self._read(
-                expected_robot_id=expected_robot_id, expected_boot_id=expected_boot_id)
-            self.generation = generation
+            generation, session, coordinator, *metadata = self._read(
+                expected_robot_id=expected_robot_id, expected_boot_id=expected_boot_id, live=live)
+            self.generation = int(generation)
+            self.live = metadata[0] if metadata else None
+            self._stamp = self.file_stamp()
             return session, coordinator
 
-    def save(self, session: AgentSession, coordinator: GoalCoordinator) -> int:
+    def save(self, session: AgentSession, coordinator: GoalCoordinator, *, live=None) -> int:
         if (not isinstance(session, AgentSession) or not isinstance(coordinator, GoalCoordinator)
                 or coordinator.session is not session or session.boot_id is None):
             raise CheckpointError('checkpoint needs one boot-bound session and its coordinator')
         # The coordinator always locks in this order; do not snapshot two
         # independently mutable objects in two separate file replacements.
         with coordinator._lock, session._strategy_lock:
-            pair = dict(schema_version=1, generation=self.generation + 1,
+            next_generation = self.generation + 1
+            pair = dict(schema_version=1 if live is None else 2, generation=next_generation,
                         session=session._to_dict_locked(), coordinator=coordinator.to_dict())
+            if live is not None:
+                pair['live'] = self._live_state(live, session)
         try:
             payload = json.dumps(pair, sort_keys=True, allow_nan=False).encode('utf-8')
             parsed = json.loads(payload)
@@ -76,7 +121,7 @@ class CombinedCheckpoint:
             raise CheckpointError('inconsistent combined checkpoint snapshot') from exc
         with self._lock():
             if self.path.exists():
-                disk_generation, disk_session, _ = self._read()
+                disk_generation, disk_session, *_ = self._read(live=live is not None)
                 if ((disk_session.robot_id, disk_session.session_id, disk_session.boot_id) !=
                         (session.robot_id, session.session_id, session.boot_id)):
                     raise CheckpointError('checkpoint identity cannot be replaced')
@@ -97,5 +142,7 @@ class CombinedCheckpoint:
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
-            self.generation = pair['generation']
+            self.generation = next_generation
+            self.live = parsed.get('live')
+            self._stamp = self.file_stamp()
             return self.generation

@@ -7,11 +7,12 @@ explicitly rather than inventing an exactly-once state transition.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass, replace
 
 from .checkpoint import CombinedCheckpoint
 from .coordinator import CoordinatorContext, GoalCoordinator
 from .events import EventEnvelope
-from .model_session import ModelWindow, StrategicModelSession
+from .model_session import AdapterOutcome, ModelWindow, StrategicModelSession
 from .phase_a import PhaseARecorder
 from .session import AgentSession
 from .tactical import TacticalEvent, TacticalGate
@@ -21,12 +22,22 @@ class SupervisorError(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class LiveReadback:
+    context: CoordinatorContext
+    reported_owner: tuple[str, str] | None
+    stopped: bool
+    terminal_state: str | None = None
+    release_id: str | None = None
+    stop_confirmed: bool = False
+
+
 class ObserveOnlySupervisor:
     """Join existing offline contracts without a dispatch or live I/O surface."""
 
     def __init__(self, session: AgentSession, recorder: PhaseARecorder,
                  tactical: TacticalGate, model: StrategicModelSession,
-                 coordinator: GoalCoordinator, checkpoint: CombinedCheckpoint):
+                 coordinator: GoalCoordinator, checkpoint: CombinedCheckpoint, *, live=False):
         if (not isinstance(session, AgentSession) or session.boot_id is None
                 or not isinstance(recorder, PhaseARecorder) or recorder.session is not session
                 or not isinstance(tactical, TacticalGate) or tactical.session is not session
@@ -41,10 +52,30 @@ class ObserveOnlySupervisor:
         self.model = model
         self.coordinator = coordinator
         self.checkpoint = checkpoint
+        self.live = live
+        self.phase = (checkpoint.live or {}).get('phase', 'stationary_observe')
+        self.pending_release_id = (checkpoint.live or {}).get('pending_release_id')
+        self.hold_reason = None
+        self.context: CoordinatorContext | None = None
+        self.observing_since = None
         self._check_alignment()
+        if live:
+            frames = [event.event_id for event in recorder._seen.values()
+                      if (event.source, event.event_kind) == ('camera', 'frame_acquired')]
+            if (len(frames) != session.world.sequence or
+                    (frames[-1] if frames else None) != session.world.last_packet_id):
+                raise SupervisorError('journal_checkpoint_mismatch')
 
     def _check_alignment(self) -> float | None:
         """Refuse a torn or externally extended journal before admitting a frame."""
+        if self.live:
+            seal = self.recorder.journal.seal()
+            saved = self.checkpoint.live
+            if (self.checkpoint.file_stamp() != self.checkpoint._stamp or
+                    (saved is None and (seal['count'] != 0 or self.session.world.sequence != 0)) or
+                    (saved is not None and saved['journal'] != seal)):
+                raise SupervisorError('journal_checkpoint_mismatch')
+            return seal['tail_time']
         records = self.recorder.journal.replay()
         if (len(records) != len(self.recorder._seen)
                 or any(self.recorder._seen.get(item.event_id) != item
@@ -71,8 +102,151 @@ class ObserveOnlySupervisor:
             raise SupervisorError('journal ahead of or out of sync with checkpoint; reconciliation required')
         return records[-1].acquired_at_robot if records else None
 
+    def hold(self, reason: str) -> None:
+        self.phase = 'hold_unverified'
+        self.hold_reason = self.hold_reason or reason
+        self.context = None
+        self.model.clear_pending()
+
+    def _save_live(self, context, *, appended=False) -> int:
+        try:
+            seal = self.recorder.journal.seal()
+            count = (self.checkpoint.live or {}).get('journal', {}).get('count', 0)
+            if seal['count'] != count + int(appended):
+                raise SupervisorError('journal_checkpoint_mismatch')
+            return self.checkpoint.save(self.session, self.coordinator, live=dict(
+                phase=self.phase, map_epoch=context.map_epoch, map_revision=context.map_revision,
+                robot_time=context.now_robot, journal=seal, pending_release_id=self.pending_release_id))
+        except (ValueError, OSError):
+            self.hold('checkpoint_commit_failed')
+            raise
+
+    def reconcile_live(self, readback: LiveReadback) -> str:
+        """First reconcile control receipts; never infer a release from an empty slot."""
+        if not self.live:
+            raise SupervisorError('live reconciliation requires a live supervisor')
+        if self.hold_reason:
+            return self.phase
+        try:
+            self._check_alignment()
+            ctx = readback.context
+            old = self.context
+            saved = self.checkpoint.live
+            if ctx.boot_id != self.session.boot_id:
+                raise SupervisorError('boot_changed')
+            if (saved and (ctx.map_epoch, ctx.map_revision) != (saved['map_epoch'], saved['map_revision'])):
+                raise SupervisorError('map_changed')
+            if (not ctx.map_verified or not ctx.sensors_fresh or
+                    ctx.now_robot < max(old.now_robot if old else 0., saved['robot_time'] if saved else 0.)):
+                raise SupervisorError('unverified_context')
+            bound = self.session.mission_id, self.session.execution['lease_id']
+            active = ctx.mission_id, ctx.lease_id
+            previous_phase = self.phase
+            if bound[1] is not None:
+                if readback.reported_owner != bound:
+                    raise SupervisorError('owner_replaced_or_unverified')
+                if ctx.local_motion_active:
+                    if self.phase != 'attached_observe' or active != bound or readback.terminal_state:
+                        raise SupervisorError('owner_replaced_or_unverified')
+                elif not readback.stopped:
+                    raise SupervisorError('unverified_stop')
+                elif readback.terminal_state and not (readback.release_id and readback.stop_confirmed):
+                    raise SupervisorError('unverified_release')
+                elif self.pending_release_id is not None and readback.release_id != self.pending_release_id:
+                    raise SupervisorError('release_receipt_changed')
+                elif self.phase == 'attached_observe':
+                    self.phase = 'awaiting_release'
+                    self.pending_release_id = readback.release_id
+                elif readback.terminal_state:
+                    assert readback.release_id is not None
+                    release_context = replace(ctx, mission_id=bound[0], lease_id=bound[1])
+                    result = {'failed': 'blocked', 'completed': 'completed', 'cancelled': 'cancelled'}
+                    self.coordinator.complete_segment(release_context, result=result[readback.terminal_state],
+                                                      release_id=readback.release_id)
+                    self.phase = 'stationary_observe'
+                    self.pending_release_id = None
+            elif ctx.local_motion_active:
+                if active != readback.reported_owner or readback.terminal_state or any(
+                    row['mission_id'] == active[0] or row['lease_id'] == active[1]
+                    for row in self.session.execution['lease_history']):
+                    raise SupervisorError('unverified_or_reused_owner')
+                self.coordinator.observe_existing_owner(ctx)
+                self.phase = 'attached_observe'
+            elif not readback.stopped or (readback.reported_owner is not None and not (
+                    readback.terminal_state and readback.release_id and readback.stop_confirmed)):
+                raise SupervisorError('unverified_stationary_owner')
+            self.context = ctx
+            if old is None or previous_phase != self.phase:
+                self.observing_since = ctx.now_robot
+            if not saved or previous_phase != self.phase:
+                self.model.clear_pending()
+                self._save_live(ctx)
+        except SupervisorError as exc:
+            self.hold(str(exc))
+        except (ValueError, OSError, TypeError, KeyError):
+            self.hold('unverified_ownership_or_storage')
+        return self.phase
+
+    def _live_context(self) -> CoordinatorContext:
+        if not self.live or self.context is None or self.phase not in {'stationary_observe', 'attached_observe'}:
+            raise SupervisorError('no verified live observation context')
+        return self.context
+
+    def record_live_signal(self, event: EventEnvelope, *, offer_model=False) -> bool:
+        """LiDAR and consented, nonspatial speech evidence never fake a visual packet."""
+        ctx = self._live_context()
+        tail_time = self._check_alignment()
+        if (event.source, event.event_kind) not in {('lidar', 'lidar_observation'), ('audio', 'speech_evidence')}:
+            raise SupervisorError('unsupported live signal')
+        if event.source == 'audio' and (ctx.local_motion_active or not isinstance(event.payload, dict)
+                or set(event.payload) != {'consented'} or event.payload['consented'] is not True
+                or self.observing_since is None or event.acquired_at_robot < self.observing_since):
+            return False
+        if (event.event_id in self.recorder._seen or event.spatial_ready or
+                (event.map_epoch, event.map_revision) != ctx.map_identity[1:3] or
+                (event.map_snapshot_id != ctx.map_snapshot_id and event.timestamp_quality != 'ingest_approximate') or
+                event.received_at_robot > ctx.now_robot or
+                (tail_time is not None and event.received_at_robot < tail_time) or
+                ctx.now_robot - event.acquired_at_robot > 10.):
+            return False
+        try:
+            self.recorder.record_acquisition(event)
+            self._save_live(ctx, appended=True)
+        except (ValueError, OSError):
+            self.hold('signal_commit_failed')
+            raise
+        if offer_model:
+            self._offer_live(event)
+        return True
+
+    def _offer_live(self, event):
+        sequence = self.recorder.journal.seal()['count']
+        self.model.offer(ModelWindow(sequence, event.acquired_at_robot, event.map_epoch,
+                                     event.map_revision, (event.event_id,)))
+
+    def accept_live_model(self, request, raw, *, discard=None):
+        if self.context is None or self.phase not in {'stationary_observe', 'attached_observe'}:
+            return self.model.complete_request(request, None, now_robot=lambda: 0., current_map=lambda: (0, None),
+                                               discard='stale')
+        ctx = self._live_context()
+        try:
+            self._check_alignment()
+            if ctx.now_robot - request.window.acquired_at_robot > 10.:
+                discard = 'stale'
+            result = self.model.complete_request(request, raw, now_robot=lambda: ctx.now_robot,
+                current_map=lambda: (ctx.map_epoch, ctx.map_revision), discard=discard)
+            if result.status == 'admitted':
+                self.coordinator.tick(ctx)
+                self._save_live(ctx)
+            return result
+        except (ValueError, OSError):
+            self.hold('model_commit_unverified')
+            return AdapterOutcome('stale', self.session.strategy['goal_revision'])
+
     def observe(self, event: EventEnvelope, attention: TacticalEvent,
                 perception: dict, *, context: CoordinatorContext) -> dict:
+        if self.live and self._live_context() != context:
+            raise SupervisorError('live observation must use current verified context')
         last_journal_time = self._check_alignment()
         if (not isinstance(event, EventEnvelope) or not isinstance(attention, TacticalEvent)
                 or not isinstance(context, CoordinatorContext) or not isinstance(perception, dict)
@@ -89,7 +263,7 @@ class ObserveOnlySupervisor:
                    (context.map_epoch, context.map_revision)
                 or (event.map_snapshot_id != context.map_snapshot_id and
                     (event.timestamp_quality != 'ingest_approximate' or event.spatial_ready))
-                or not event.acquired_at_robot <= context.now_robot
+                or not event.received_at_robot <= context.now_robot
                 or (attention.session_id, attention.boot_id, attention.map_epoch,
                     attention.map_revision, attention.mission_id, attention.lease_id) !=
                    (event.session_id, event.boot_id, event.map_epoch,
@@ -103,8 +277,9 @@ class ObserveOnlySupervisor:
             raise SupervisorError('duplicate observation; already checkpointed')
         if ((self.session.world.sequence > 0
              and event.acquired_at_robot <= self.session.updated_at)
-                or (last_journal_time is not None
-                    and event.acquired_at_robot <= last_journal_time)):
+                or (last_journal_time is not None and
+                    (event.received_at_robot < last_journal_time if self.live else
+                     event.acquired_at_robot <= last_journal_time))):
             raise SupervisorError('non-monotonic observation timestamp')
         status = self.recorder.revisions.status()
         if ((status['boot_id'], status['map_epoch'], status['map_revision'], status['status']) !=
@@ -126,6 +301,11 @@ class ObserveOnlySupervisor:
         self.session.update(perception, observed_at=event.acquired_at_robot,
                             packet_id=event.event_id, mission_id=event.mission_id,
                             lease_id=event.lease_id)
+        if self.live:
+            generation = self._save_live(context, appended=True)
+            self._offer_live(event)
+            return dict(event_id=event.event_id, checkpoint_generation=generation,
+                        spatial_ready=False, motor_authority=False, dispatch_performed=False)
         self.model.offer(ModelWindow(self.session.world.sequence,
             event.acquired_at_robot, event.map_epoch, event.map_revision,
             (event.event_id,)))

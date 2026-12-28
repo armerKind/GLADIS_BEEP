@@ -96,9 +96,9 @@ class PhaseARecorder:
 
     def record_acquisition(self, event: EventEnvelope) -> bool:
         self._owner(event)
-        if (event.event_kind, event.source) not in {("frame_acquired", "camera"),
-                                                    ("lidar_observation", "lidar")}:
-            raise ValueError("expected camera or LiDAR acquisition")
+        kinds = {("frame_acquired", "camera"), ("lidar_observation", "lidar"), ("speech_evidence", "audio")}
+        if (event.event_kind, event.source) not in kinds or (event.source == "audio" and event.spatial_ready):
+            raise ValueError("expected camera, LiDAR or nonspatial speech evidence")
         if not self._revision_matches(event):
             raise SessionIdentityError("event map revision is stale/unproven")
         if event.event_id in self._seen:
@@ -107,7 +107,8 @@ class PhaseARecorder:
             return False
         self.journal.append(event)
         self._seen[event.event_id] = event
-        self.pose_ring.append(event)
+        if event.source in {"camera", "lidar"}:
+            self.pose_ring.append(event)
         return True
 
     def record_place(self, event: EventEnvelope, *, free_cells: set[tuple[int, int]],
