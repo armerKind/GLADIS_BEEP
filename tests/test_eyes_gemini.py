@@ -8,7 +8,7 @@ from unittest import mock
 
 from PIL import Image
 
-from beep_eyes.gemini import GeminiError, GeminiVisionClient, MAX_RESPONSE_BYTES, _default_transport
+from beep_eyes.gemini import GEMINI_ROBOTICS_ER2, GeminiError, GeminiVisionClient, MAX_RESPONSE_BYTES, _default_transport
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "eyes_response.json"
@@ -90,6 +90,33 @@ class GeminiVisionClientTests(unittest.TestCase):
         self.assertIn("semantic_target", prompt)
         self.assertIn("duplicate-looking camera images were filtered", prompt)
         self.assertNotIn("GREEN BASEBALL CAP", prompt)
+
+    def test_er2_snapshot_requests_low_thinking_and_nonempty_text(self):
+        wire = {
+            "schema_version": "1.0", "scene_summary": "Synthetic room.", "changes": [],
+            "entities": [], "hazards": [], "attention_type": "none", "attention_id": "",
+            "attention_reason": "No salient target.", "goal": "Observe only.", "steps": [],
+            "confidence": 0.8, "uncertainty": [], "escalate": False, "escalation_reason": "",
+        }
+        transport = mock.Mock(return_value={"candidates": [{"content": {"parts": [{"text": json.dumps(wire)}]}}]})
+        client = GeminiVisionClient(api_key="unit-test", model=GEMINI_ROBOTICS_ER2, transport=transport)
+        result = client.analyze_frame(jpeg())
+        transport.assert_called_once()
+        url, _, body, _ = transport.call_args.args
+        self.assertTrue(url.endswith(f"/models/{GEMINI_ROBOTICS_ER2}:generateContent"))
+        config = json.loads(body)["generationConfig"]
+        self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "LOW"})
+        fields = config["responseJsonSchema"]["properties"]
+        entities = fields["entities"]["items"]["properties"]
+        hazards = fields["hazards"]["items"]["properties"]
+        for field in (fields["attention_reason"], fields["scene_summary"], fields["goal"],
+                      fields["changes"]["items"], fields["uncertainty"]["items"],
+                      entities["id"], entities["description"], hazards["description"]):
+            self.assertEqual(field["minLength"], 1)
+        self.assertNotIn("minLength", fields["attention_id"])
+        self.assertNotIn("minLength", fields["escalation_reason"])
+        self.assertEqual(result["attention"], {"target_type": "none", "target_id": None, "reason": "No salient target."})
+        self.assertIsNone(result["escalation_reason"])
 
     def test_rejects_non_json_model_output(self):
         def transport(*_):

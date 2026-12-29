@@ -215,7 +215,7 @@ class LiveLifeLoop:
 
     def __init__(self, directory: Path, bridge: ReadOnlyBridge, *, no_cloud_vision=True,
                  factories=ProducerFactories(), clock=time.monotonic, submit=daemon_submit,
-                 producer_timeout_s=8.):
+                 producer_timeout_s=9.5):
         self.directory = Path(directory)
         self.checkpoint = CombinedCheckpoint(self.directory / 'stack2_checkpoint.json')
         self.journal = EventJournal(self.directory / 'event_journal.jsonl')

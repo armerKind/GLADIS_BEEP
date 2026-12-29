@@ -44,7 +44,7 @@ class HermesCodexStrategy:
     model: str = DEFAULT_HERMES_MODEL
     profile: str | None = None
     run: Callable = subprocess.run
-    timeout_s: float = 7.5
+    timeout_s: float = 9.0
     _unconfirmed: bool = False
 
     def __post_init__(self):

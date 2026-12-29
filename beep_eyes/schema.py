@@ -303,8 +303,8 @@ GEMINI_COMPACT_JSON_SCHEMA: dict[str, Any] = {
     ],
     "properties": {
         "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
-        "scene_summary": {"type": "string"},
-        "changes": {"type": "array", "items": {"type": "string"}},
+        "scene_summary": {"type": "string", "minLength": 1},
+        "changes": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "entities": {
             "type": "array",
             "items": {
@@ -312,7 +312,7 @@ GEMINI_COMPACT_JSON_SCHEMA: dict[str, Any] = {
                 "required": ["kind", "id", "description", "position", "engagement", "proximity", "visible_features", "confidence"],
                 "properties": {
                     "kind": {"type": "string", "enum": ["person", "object"]},
-                    "id": {"type": "string"}, "description": {"type": "string"},
+                    "id": {"type": "string", "minLength": 1}, "description": {"type": "string", "minLength": 1},
                     "position": {"type": "string", "enum": sorted(POSITIONS)},
                     "engagement": {"type": "string", "enum": sorted(ENGAGEMENTS)},
                     "proximity": {"type": "string", "enum": sorted(PROXIMITIES)},
@@ -328,28 +328,30 @@ GEMINI_COMPACT_JSON_SCHEMA: dict[str, Any] = {
                 "required": ["type", "description", "position", "confidence"],
                 "properties": {
                     "type": {"type": "string", "enum": sorted(HAZARD_TYPES)},
-                    "description": {"type": "string"},
+                    "description": {"type": "string", "minLength": 1},
                     "position": {"type": "string", "enum": sorted(POSITIONS)},
                     "confidence": {"type": "number"},
                 },
             },
         },
         "attention_type": {"type": "string", "enum": sorted(TARGET_TYPES)},
-        "attention_id": {"type": "string"}, "attention_reason": {"type": "string"},
-        "goal": {"type": "string"},
+        # Empty IDs/reasons that normalize to null remain valid when no target or
+        # escalation is selected. The local validator enforces the conditions.
+        "attention_id": {"type": "string"}, "attention_reason": {"type": "string", "minLength": 1},
+        "goal": {"type": "string", "minLength": 1},
         "steps": {
             "type": "array",
             "items": {
                 "type": "object", "required": ["skill", "reason", "argument", "amount"],
                 "properties": {
                     "skill": {"type": "string", "enum": sorted(SKILLS)},
-                    "reason": {"type": "string"}, "argument": {"type": "string"},
+                    "reason": {"type": "string", "minLength": 1}, "argument": {"type": "string"},
                     "amount": {"type": "number"},
                 },
             },
         },
         "confidence": {"type": "number"},
-        "uncertainty": {"type": "array", "items": {"type": "string"}},
+        "uncertainty": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "escalate": {"type": "boolean"}, "escalation_reason": {"type": "string"},
     },
 }

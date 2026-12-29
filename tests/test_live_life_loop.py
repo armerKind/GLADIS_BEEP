@@ -388,6 +388,7 @@ class LiveLifeLoopTests(unittest.TestCase):
         self.assertIn('--toolsets=', argv)
         self.assertEqual(argv[argv.index('--provider') + 1], 'openai-codex')
         self.assertEqual(argv[-2:], ['--query-file', '-'])
+        self.assertEqual(kwargs['timeout'], 9.)
         self.assertNotIn('GEMINI_API_KEY', kwargs['env'])
         prompt = json.loads(kwargs['input'].split(b'Observation JSON:\n', 1)[1])
         self.hermes.append(prompt)
@@ -538,6 +539,25 @@ class LiveLifeLoopTests(unittest.TestCase):
             report = self.check_phase(loop, 'attached_observe')
         self.assertEqual(report['goal_revision'], 0)
         self.assertEqual(self.bridge.paths.count('/mission'), report['polls'])
+
+    def test_camera_evidence_age_is_still_fenced_within_model_worker_deadline(self):
+        factories = ProducerFactories(camera=lambda _: lambda: deepcopy(PERCEPTION), strategy=lambda: lambda _: None,
+                                      strategy_lidar_period_s=10., camera_period_s=10.)
+        loop = self.build(vision=True, factories=factories)
+        self.check_phase(loop, 'stationary_observe')
+        self.jobs.model('baseline-lidar')
+        self.check_phase(loop, 'stationary_observe')
+        self.jobs.run('camera')
+        self.check_phase(loop, 'stationary_observe', delta=3.5)
+        assert loop._model_job is not None
+        self.assertEqual(loop._model_job.deadline - self.bridge.now, 9.5)
+        data = self.jobs.job('model')[2][0]
+        self.assertTrue(any(row['source'] == 'camera' for row in data['window']['events']))
+        self.jobs.model('over-age-vision')
+        report = self.check_phase(loop, 'stationary_observe', delta=6.25)
+        self.assertEqual(self.bridge.now - data['window']['acquired_at_robot'], 10.25)
+        self.assertEqual(report['producer_outcomes'], {'model_admitted': 1, 'model_stale': 1})
+        self.assertEqual(report['goal_revision'], 1)  # Only the baseline LiDAR proposal.
 
     def test_cli_rejects_conflicting_provider_flags_before_network(self):
         argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),
