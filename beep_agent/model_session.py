@@ -32,6 +32,8 @@ def _live_summary(event):
     if (event.source, event.event_kind) == ('audio', 'speech_evidence') and payload.get('consented') is True:
         return {'consented_speech_detected': True}  # no transcript, audio or identity
     if (event.source, event.event_kind) == ('camera', 'frame_acquired'):
+        if payload == {'screened_snapshot': True}:
+            return {'screened_snapshot': True}
         summary = payload.get('qualitative_summary')
         if isinstance(summary, str):
             return {'qualitative_summary': summary[:512]}

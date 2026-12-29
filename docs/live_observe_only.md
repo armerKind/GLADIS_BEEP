@@ -43,24 +43,35 @@ vision-strategy producers; a separately injected nonvision strategy does not
 receive restored visual world data. Factories are trusted composition hooks,
 not a sandbox for third-party code or permission to upload images.
 
-- `--hermes-strategy` uses an isolated, tool-free `hermes chat` one-shot turn
+- `--gemini-strategy` selects a tool-free, direct Gemini Robotics ER 2
+  `generateContent` request with `LOW` thinking and a typed `GoalProposal`
+  response. It never spawns Hermes. Without the camera opt-in it sends text
+  only: bounded LiDAR, consented speech presence and optional speech memory.
+  With `--gemini-er2-camera`, one request carries the locally screened JPEG and
+  its same-lease LiDAR context. There is no separate perception request. The
+  camera triggers the turn; if capture is occluded or fails, that turn is
+  skipped rather than uploading anything or silently falling back. Only
+  capture provenance is journaled, not the JPEG or a fabricated perception.
+- `--hermes-strategy` is the legacy one-shot comparison, mutually exclusive
+  with `--gemini-strategy`, not the tactical route. It uses a tool-free `hermes chat` turn
   with `openai-codex`, not a resumed Telegram chat or a second durable goal
   store. The default Codex model is `gpt-6.2-sol`; `--hermes-model` and
   `--hermes-profile` select the turn only and do not rewrite Hermes settings.
   The text prompt uses bounded journal-linked evidence, and goal admission
-  stays with the supervisor. `--memory-file` optionally sends a bounded
-  excerpt of confirmed speech memory; no visual-trait fields are sent and
-  the file is not written. An ambiguous Hermes exit quarantines that adapter
+  stays with the supervisor. An ambiguous Hermes exit quarantines that adapter
   for the run, rather than retrying a potentially active remote turn.
 - `--gemini-er2-camera` permits one locally screened JPEG per snapshot to the
   Gemini `generateContent` inference API. This is separate from BEEP's read-only
-  HTTP interface. It uses `gemini-robotics-er-2-preview`, honors a compatible
-  `BEEP_EYES_MODEL` override, and resolves `GEMINI_API_KEY` or `GOOGLE_API_KEY`
-  only when the camera factory is enabled. No tools or action intent are
-  accepted. The streaming preview is not a REST override; a future Live API
-  analyzer can implement the same `analyze_frame` contract.
-- The flags are independent. `--no-cloud-vision` rejects the camera flag and
-  leaves Codex with LiDAR, consented speech and optionally speech memory.
+  HTTP interface. When used without `--gemini-strategy` it uses the standalone
+  perception producer and honors a compatible `BEEP_EYES_MODEL` override.
+  Direct strategy uses `gemini-robotics-er-2-preview` in both modes. Either
+  Gemini producer needs `GEMINI_API_KEY` or `GOOGLE_API_KEY`; text-only strategy
+  uses that key for text inference, not for camera access. The streaming
+  preview is not a REST override.
+- `--memory-file` gives either strategy an optional bounded excerpt of
+  confirmed speech memory. No visual-trait fields are sent; the file is not
+  written. `--no-cloud-vision` rejects the camera flag and strips any restored
+  visual world data from the prompt.
   Opting in to the camera does **not** make a lens visibility check a consent
   check. Only enable image transfer in an authorized setting under applicable
   [provider terms](https://ai.google.dev/gemini-api/terms). Neither provider was

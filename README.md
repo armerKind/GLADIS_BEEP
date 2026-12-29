@@ -131,9 +131,11 @@ selects the host's passive observer (host-tested, not commissioned on BEEP).
 It polls `GET /mission`, journals bounded LiDAR summaries, and can attach to
 an independently started local mission without steering or cancelling it.
 It never starts motion or plays audio, and uses no camera/model by default.
-`--hermes-strategy` opts in to advisory Codex text inference;
-`--gemini-er2-camera` explicitly opts in to screened Gemini snapshots and
-conflicts with `--no-cloud-vision`. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
+`--gemini-strategy` opts in to direct advisory Gemini ER 2 inference without
+spawning Hermes. It is text-only unless `--gemini-er2-camera` explicitly opts
+in to screened snapshots in the same request. The camera flag conflicts with
+`--no-cloud-vision`. `--hermes-strategy` remains a mutually exclusive legacy
+comparison. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
 restore the same boot-bound session; do not share it with fixture or moving-eyes
 output. Only the canonical `ObserveOnlySupervisor` writes observations and the
 `CombinedCheckpoint` pair. If ownership, boot/map identity, or the journal and

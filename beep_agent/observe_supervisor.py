@@ -198,10 +198,13 @@ class ObserveOnlySupervisor:
         return self.context
 
     def record_live_signal(self, event: EventEnvelope, *, offer_model=False) -> bool:
-        """LiDAR and consented, nonspatial speech evidence never fake a visual packet."""
+        """Journal signals and screened snapshot metadata without inventing perception."""
         ctx = self._live_context()
         tail_time = self._check_alignment()
-        if (event.source, event.event_kind) not in {('lidar', 'lidar_observation'), ('audio', 'speech_evidence')}:
+        signal = event.source, event.event_kind
+        snapshot = (signal == ('camera', 'frame_acquired') and event.payload == {'screened_snapshot': True}
+                    and offer_model and event.timestamp_quality == 'ingest_approximate')
+        if not snapshot and signal not in {('lidar', 'lidar_observation'), ('audio', 'speech_evidence')}:
             raise SupervisorError('unsupported live signal')
         if event.source == 'audio' and (ctx.local_motion_active or not isinstance(event.payload, dict)
                 or set(event.payload) != {'consented'} or event.payload['consented'] is not True
@@ -222,7 +225,10 @@ class ObserveOnlySupervisor:
             raise
         if offer_model:
             self._offer_live(event)
-        self._remember_live_evidence(event)
+        # A fused image is consumed once and detached from this writer. Don't
+        # reuse its metadata in a future window lacking the actual JPEG.
+        if not snapshot:
+            self._remember_live_evidence(event)
         return True
 
     def _remember_live_evidence(self, event):

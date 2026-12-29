@@ -42,7 +42,8 @@ def _request_json(url: str, headers: dict[str, str], body: bytes, timeout_s: flo
                 raise GeminiError("Gemini response is too large")
             return json.loads(data)
     except urllib.error.HTTPError as exc:
-        detail = exc.read(1000).decode("utf-8", errors="replace")
+        with exc:
+            detail = exc.read(1000).decode("utf-8", errors="replace")
         raise GeminiError(f"Gemini HTTP {exc.code}: {detail}") from exc
     except GeminiError:
         raise
@@ -128,6 +129,52 @@ class GeminiVisionClient:
                 or "-streaming" in self.model or "-live" in self.model or "native-audio" in self.model):
             raise GeminiError("expected a Gemini generateContent model, not a Live API model")
         return self.model
+
+    def generate_proposal_json(self, prompt: str, schema: dict, *, jpeg: bytes | None = None,
+                               max_reply_bytes: int = 8192) -> Any:
+        """One redirect-free, tool-free response, with an image only if explicitly supplied."""
+        model = self.frame_model()
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        if jpeg is not None:
+            ensure_visible(jpeg)
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}})
+        body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": {
+            "maxOutputTokens": 1536, "responseMimeType": "application/json", "responseJsonSchema": schema,
+            "thinkingConfig": {"thinkingLevel": "LOW"},
+        }}
+        transport = _snapshot_transport if self.transport is _default_transport else self.transport
+        try:
+            response = transport(f"{self.api_base.rstrip('/')}/models/{model}:generateContent",
+                                 {"Content-Type": "application/json", "x-goog-api-key": self.api_key},
+                                 json.dumps(body).encode("utf-8"), self.timeout_s)
+        except GeminiError as exc:
+            if isinstance(exc.__cause__, TimeoutError) or isinstance(getattr(exc.__cause__, "reason", None), TimeoutError):
+                raise TimeoutError("Gemini strategy request timed out") from exc
+            raise
+        try:
+            candidate = response["candidates"][0]
+            reply_parts = candidate["content"]["parts"]
+            if candidate.get("finishReason") != "STOP" or not isinstance(reply_parts, list):
+                raise GeminiError("Gemini proposal did not complete")
+            text = []
+            for part in reply_parts:
+                if not isinstance(part, dict) or set(part) - {"text", "thought", "thoughtSignature"}:
+                    raise GeminiError("Gemini proposal returned a non-text part")
+                if not isinstance(part.get("text"), str):
+                    raise GeminiError("Gemini proposal returned an invalid text part")
+                if part.get("thought") is not True:
+                    text.append(part["text"])
+            reply = "".join(text)
+            if len(reply.encode("utf-8")) > max_reply_bytes:
+                raise GeminiError("Gemini proposal exceeds the reply limit")
+            def no_duplicates(pairs):
+                obj = dict(pairs)
+                if len(obj) != len(pairs):
+                    raise GeminiError("Gemini proposal has duplicate fields")
+                return obj
+            return json.loads(reply, object_pairs_hook=no_duplicates)
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            raise GeminiError("Gemini proposal response is not valid JSON content") from exc
 
     def analyze_frame(self, jpeg: bytes) -> dict[str, Any]:
         """One visible JPEG in; normalized qualitative perception out. No tools."""

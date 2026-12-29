@@ -126,6 +126,40 @@ class GeminiVisionClientTests(unittest.TestCase):
         with self.assertRaisesRegex(GeminiError, "not valid JSON"):
             client.analyze({}, jpeg(), jpeg())
 
+    def test_direct_proposal_rejects_tool_parts_and_duplicate_fields(self):
+        for parts in ([{"functionCall": {"name": "unrequested"}}], [{"text": '{"x":0,"x":1}'}]):
+            with self.subTest(parts=parts):
+                client = GeminiVisionClient(api_key="unit-test", model=GEMINI_ROBOTICS_ER2, transport=lambda *_: {
+                    "candidates": [{"finishReason": "STOP", "content": {"parts": parts}}]})
+                with self.assertRaises(GeminiError):
+                    client.generate_proposal_json("Test proposal", {})
+
+    def test_direct_proposal_does_not_follow_redirect(self):
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                paths.append(self.path)
+                self.send_response(307)
+                self.send_header("Location", "/must-not-follow")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = GeminiVisionClient("unit-test", model=GEMINI_ROBOTICS_ER2,
+                                            api_base=f"http://127.0.0.1:{server.server_port}")
+                with self.assertRaisesRegex(GeminiError, "HTTP 307"):
+                    client.generate_proposal_json("Test proposal", {})
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        self.assertEqual(paths, [f"/models/{GEMINI_ROBOTICS_ER2}:generateContent"])
+
     def test_rejects_missing_candidate(self):
         client = GeminiVisionClient(api_key="x", transport=lambda *_: {})
         with self.assertRaisesRegex(GeminiError, "no candidate"):

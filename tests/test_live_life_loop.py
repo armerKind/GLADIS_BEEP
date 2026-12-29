@@ -1,6 +1,7 @@
 """Deterministic host replay using the real supervisor, strategy, and durable files."""
 from concurrent.futures import Future
 from copy import deepcopy
+import base64
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from beep_agent.live_life_loop import LiveLifeLoop, ProducerFactories, ReadOnlyB
 from beep_agent.live_producers import live_producer_factories
 from beep_agent.memory import SemanticMemory
 from beep_agent.observe_supervisor import ObserveOnlySupervisor
-from beep_eyes.gemini import GEMINI_ROBOTICS_ER2
+from beep_eyes.gemini import GEMINI_ROBOTICS_ER2, GeminiVisionClient
 from PIL import Image
 from scripts import run_beep_life_loop
 
@@ -559,6 +560,129 @@ class LiveLifeLoopTests(unittest.TestCase):
         self.assertEqual(report['producer_outcomes'], {'model_admitted': 1, 'model_stale': 1})
         self.assertEqual(report['goal_revision'], 1)  # Only the baseline LiDAR proposal.
 
+    def fake_direct_strategy(self, url, headers, body, timeout):
+        self.assertEqual(url, f'https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_ROBOTICS_ER2}:generateContent')
+        self.assertEqual(headers['x-goog-api-key'], 'fake-gemini-only')
+        self.assertEqual(timeout, 6.)
+        request = json.loads(body)
+        self.assertEqual(set(request), {'contents', 'generationConfig'})
+        config = request['generationConfig']
+        self.assertEqual(config['thinkingConfig'], {'thinkingLevel': 'LOW'})
+        schema = config['responseJsonSchema']
+        self.assertIs(schema['additionalProperties'], False)
+        self.assertEqual(schema['properties']['goal_name']['enum'], ['explore', 'observe', 'rest'])
+        self.assertNotIn('steps', schema['properties'])
+        parts = request['contents'][0]['parts']
+        packet = json.loads(parts[0]['text'].split('Observation JSON:\n', 1)[1])
+        context = packet['context']
+        frames = [e for e in context['window']['events'] if e['source'] == 'camera']
+        if frames:
+            self.assertEqual(len(parts), 2)
+            self.assertEqual(parts[1]['inlineData']['mimeType'], 'image/jpeg')
+            self.assertEqual(base64.b64decode(parts[1]['inlineData']['data']), self.bridge.jpeg)
+            self.assertEqual(frames[0]['summary'], {'screened_snapshot': True})
+        else:
+            self.assertEqual(len(parts), 1)
+        self.gemini.append(context)
+        reply = {**packet['bindings'], 'goal_name': 'observe', 'source_event_ids': context['window']['source_event_ids'],
+                 'reason': 'Observe using the available evidence.'}
+        self.assertEqual(set(reply), set(schema['required']))
+        return {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps(reply)}]}}]}
+
+    def test_direct_text_only_cli_has_no_camera_or_restored_visual_data(self):
+        legacy = self.build(vision=True)
+        self.check_phase(legacy, 'stationary_observe')
+        picture = deepcopy(PERCEPTION)
+        picture['scene']['summary'] = 'PRIVATE_RESTORED_SCENE'
+        self.jobs.camera(picture)
+        self.check_phase(legacy, 'stationary_observe')
+        legacy.close()
+        self.gemini, self.jobs = [], ManualJobs()
+        bank = self.root / 'speech.json'
+        original_poll = LiveLifeLoop.poll
+
+        def replay(loop):
+            speech = self.speech(loop) if loop.polls == 1 else None
+            self.bridge.now += .5
+            report = original_poll(loop, speech=speech)
+            if loop._model_job is not None:
+                self.jobs.run('model')
+            return report
+
+        argv = ['run_beep_life_loop.py', '--live-observe-only', '--gemini-strategy', '--no-cloud-vision',
+                '--output-root', str(self.root), '--bridge-url', 'http://fake.invalid', '--max-polls', '3',
+                '--memory-file', str(bank)]
+        with (patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only'}, clear=True),
+              patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()) as stdout,
+              patch('beep_agent.live_life_loop.ReadOnlyBridge', return_value=self.transport),
+              patch('beep_agent.live_life_loop.LiveLifeLoop', side_effect=lambda *a, **k: LiveLifeLoop(
+                  *a, **k, clock=lambda: self.bridge.now, submit=self.jobs.submit)),
+              patch.object(LiveLifeLoop, 'poll', replay), patch('time.sleep'),
+              patch('beep_agent.live_producers.live_producer_factories', side_effect=lambda **kw:
+                  live_producer_factories(**kw, gemini_transport=self.fake_direct_strategy)),
+              patch.object(SemanticMemory, 'speech_prompt_context', return_value=[{'source': 'confirmed_speech_memory',
+                                                                                 'heard': 'Remembered request'}]),
+              patch.object(self.transport, 'camera_jpeg', side_effect=AssertionError('camera under the latch')),
+              patch('beep_agent.live_producers.subprocess.run', side_effect=AssertionError('unexpected subprocess'))):
+            run_beep_life_loop.main()
+        first, _, final = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual((first['goal_revision'], final['goal_revision'], final['goal']), (0, 1, 'observe'))
+        self.assertEqual(final['producer_outcomes'], {'model_superseded': 1, 'model_admitted': 1})
+        self.assertEqual(set(self.bridge.paths), {'/mission'})
+        prompt = self.gemini[-1]
+        self.assertEqual({e['source'] for e in prompt['window']['events']}, {'lidar', 'audio'})
+        self.assertIn('Remembered request', json.dumps(prompt['episodes']))
+        self.assertNotIn('PRIVATE_RESTORED_SCENE', json.dumps(self.gemini))
+        self.assertFalse(bank.exists())
+
+    def test_direct_fused_snapshot_one_hop_and_exact_lease_release(self):
+        self.gemini = []
+        self.bridge.jpeg = self.snapshot_jpeg('gray')
+        self.bridge.set_owner('a')
+        with (patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only'}, clear=True),
+              patch.object(GeminiVisionClient, 'analyze_frame', side_effect=AssertionError('extra API hop')),
+              patch('beep_agent.live_producers.subprocess.run', side_effect=AssertionError('unexpected subprocess'))):
+            loop = self.build(vision=True, factories=live_producer_factories(gemini_strategy=True, gemini_er2_camera=True,
+                gemini_transport=self.fake_direct_strategy))
+            first = self.check_phase(loop, 'attached_observe')
+            self.jobs.run('camera')
+            self.check_phase(loop, 'attached_observe')
+            self.jobs.run('model')
+            self.assertEqual(self.check_phase(loop, 'attached_observe')['goal_revision'], 1)
+            self.bridge.release(receipt='r-a')
+            self.check_phase(loop, 'awaiting_release')
+            self.check_phase(loop, 'stationary_observe')
+            self.check_phase(loop, 'stationary_observe', delta=10.)
+            self.jobs.run('camera')
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('model')
+            final = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(first['session_id'], final['session_id'])
+        self.assertEqual(final['goal_revision'], 2)
+        self.assertEqual(final['producer_outcomes'], {'model_admitted': 2})
+        assert loop.supervisor is not None
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], ['r-a'])
+        self.assertEqual([p['owner']['lease_id'] for p in self.gemini], ['l-a', None])
+        for context in self.gemini:
+            self.assertEqual({e['source'] for e in context['window']['events']}, {'camera', 'lidar'})
+            self.assertTrue(all(e['lease_id'] == context['owner']['lease_id'] for e in context['window']['events']))
+        self.assertEqual(self.bridge.paths.count('/frame.jpg'), len(self.gemini))
+        events = [json.loads(line) for line in loop.journal.path.read_text().splitlines()]
+        self.assertEqual([e['payload'] for e in events if e['source'] == 'camera'], [{'screened_snapshot': True}] * 2)
+
+    def test_direct_fused_lens_cap_blocks_all_inference_for_that_window(self):
+        self.bridge.jpeg = self.snapshot_jpeg('black')
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only'}, clear=True):
+            loop = self.build(vision=True, factories=live_producer_factories(gemini_strategy=True, gemini_er2_camera=True,
+                gemini_transport=lambda *_: self.fail('unexpected API call')))
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('camera')
+            report = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(report['producer_outcomes'], {'camera_error': 1})
+        self.assertEqual(report['goal_revision'], 0)
+        self.assertEqual(len(self.jobs.jobs), 1)  # No inference job created, including text fallback.
+        self.assertEqual(self.bridge.paths.count('/frame.jpg'), 1)
+
     def test_cli_rejects_conflicting_provider_flags_before_network(self):
         argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),
                 '--bridge-url', 'http://fake.invalid', '--no-cloud-vision', '--gemini-er2-camera']
@@ -568,3 +692,11 @@ class LiveLifeLoopTests(unittest.TestCase):
                 run_beep_life_loop.main()
         self.assertEqual(exc.exception.code, 2)
         self.assertIn('conflicts with --no-cloud-vision', stderr.getvalue())
+        argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),
+                '--bridge-url', 'http://fake.invalid', '--gemini-strategy', '--hermes-strategy']
+        with (patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()) as stderr,
+              patch('beep_agent.live_life_loop.ReadOnlyBridge', side_effect=AssertionError('must not construct'))):
+            with self.assertRaises(SystemExit) as exc:
+                run_beep_life_loop.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn('not allowed with argument', stderr.getvalue())

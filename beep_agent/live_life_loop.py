@@ -138,6 +138,8 @@ class ProducerFactories:
     normalized qualitative perception dict, not raw media. The strategic
     factory handles prompts only, and under the latch receives no visual world
     data from a prior opt-in run. Factory construction must be local/cheap.
+    A snapshot_strategy is a separate opt-in: the writer binds one screened
+    JPEG to a journal window and hands it off once, without saving the bytes.
     """
     camera: object = None
     strategy: object = None
@@ -145,6 +147,7 @@ class ProducerFactories:
     strategy_lidar_period_s: float | None = None
     camera_period_s: float = 0.
     memory_source: Callable[[], list[dict]] | None = None
+    snapshot_strategy: Callable[[], Callable] | None = None
 
     def build(self, bridge, *, no_cloud_vision):
         failures = []
@@ -161,6 +164,9 @@ class ProducerFactories:
                 failures.append('producer_factory_error')
                 return None
 
+        if not no_cloud_vision and self.snapshot_strategy is not None:
+            strategy = make(self.snapshot_strategy)
+            return (bridge.camera_jpeg if strategy is not None else None), strategy, failures
         camera = None if no_cloud_vision else make(self.camera, bridge.camera_jpeg)
         strategy_factory = self.strategy if no_cloud_vision else self.vision_strategy or self.strategy
         return camera, make(strategy_factory), failures
@@ -188,6 +194,7 @@ class _Job(Generic[Ticket]):
     result: Future
     deadline: float
     expired: bool = False
+    binary: bool = False
 
     def poll(self, now):
         if now >= self.deadline and not self.expired:
@@ -199,7 +206,10 @@ class _Job(Generic[Ticket]):
             return 'stale', None
         try:
             value = self.result.result()
-            if isinstance(value, (str, bytes)):
+            if self.binary:
+                if not isinstance(value, bytes) or not 0 < len(value) <= 2_000_000:
+                    raise ValueError('invalid snapshot result')
+            elif isinstance(value, (str, bytes)):
                 if len(value) > 131_072:
                     raise ValueError('unbounded provider result')
                 value = json.loads(value)
@@ -225,6 +235,7 @@ class LiveLifeLoop:
         self.timeout_s = producer_timeout_s
         self.no_cloud_vision = no_cloud_vision
         self.factories = factories
+        self._fused_snapshot = not no_cloud_vision and factories.snapshot_strategy is not None
         self.supervisor = None
         self._hold = None
         self._closed = False
@@ -315,10 +326,25 @@ class LiveLifeLoop:
             # Distinguish invalid perception from an interrupted canonical commit.
             supervisor._check_alignment()
 
+    def _offer_snapshot(self, ctx, before):
+        supervisor = self.supervisor
+        assert supervisor is not None
+        if (before.map_identity[:3], before.mission_id, before.lease_id) == (
+                ctx.map_identity[:3], ctx.mission_id, ctx.lease_id):
+            event = self._event(ctx, 'frame_acquired', 'camera', f'frame:{before.now_robot:.9f}',
+                                {'screened_snapshot': True}, acquired=before.now_robot,
+                                snapshot_id=before.map_snapshot_id)
+            if supervisor.record_live_signal(event, offer_model=True):
+                self.observations += 1
+                return True
+        self._mark('camera_stale')
+        return False
+
     def _producer_step(self, ctx):
         supervisor = self.supervisor
         assert supervisor is not None
         now = self.clock()
+        jpeg = None
         job = self._camera_job
         if job is not None:
             outcome, value = job.poll(now)
@@ -328,14 +354,18 @@ class LiveLifeLoop:
                 self._camera_job = None
                 if outcome == 'ready' and ctx is not None:
                     before, owner_epoch = job.ticket
-                    if owner_epoch == len(supervisor.session.execution['lease_history']):
-                        self._consume_camera(ctx, before, value)
-                    else:
+                    if owner_epoch != len(supervisor.session.execution['lease_history']):
                         self._mark('camera_stale')
+                    elif self._fused_snapshot:
+                        if self._offer_snapshot(ctx, before):
+                            jpeg = value
+                    else:
+                        self._consume_camera(ctx, before, value)
         if (self._camera is not None and self._camera_job is None and ctx is not None
-                and now >= self._next_camera_at):
+                and now >= self._next_camera_at
+                and (not self._fused_snapshot or (self._model_job is None and jpeg is None))):
             self._camera_job = _Job((ctx, len(supervisor.session.execution['lease_history'])),
-                                    self.submit(self._camera), now + self.timeout_s)
+                                    self.submit(self._camera), now + self.timeout_s, binary=self._fused_snapshot)
             self._next_camera_at = now + self.factories.camera_period_s
 
         job = self._model_job
@@ -348,7 +378,8 @@ class LiveLifeLoop:
                 self._mark('model_' + result.status.removeprefix('producer_'))
             elif outcome == 'producer_timeout':
                 self._mark('model_timeout')
-        if self._strategy is not None and self._model_job is None and ctx is not None and not supervisor.hold_reason:
+        if (self._strategy is not None and self._model_job is None and ctx is not None and not supervisor.hold_reason
+                and (not self._fused_snapshot or jpeg is not None)):
             request = supervisor.model.begin_request(current_map=lambda: (ctx.map_epoch, ctx.map_revision))
             if isinstance(request, ModelRequest):
                 prompt = deepcopy(request.context)
@@ -367,7 +398,8 @@ class LiveLifeLoop:
                         if not window['events']:
                             supervisor.accept_live_model(request, None, discard='privacy_filtered')
                             return
-                self._model_job = _Job(request, self.submit(self._strategy, prompt), now + self.timeout_s)
+                args = (prompt, jpeg) if self._fused_snapshot else (prompt,)
+                self._model_job = _Job(request, self.submit(self._strategy, *args), now + self.timeout_s)
 
     def poll(self, *, speech: EventEnvelope | None = None):
         if self._closed or threading.get_ident() != self._writer_thread:
@@ -401,13 +433,14 @@ class LiveLifeLoop:
             revisions.update(status)
             eligible = phase in {'stationary_observe', 'attached_observe'}
             if eligible:
+                offer_text = self._strategy is not None and not self._fused_snapshot
                 if speech is not None:
                     if ((speech.robot_id, speech.session_id, speech.boot_id) ==
                             ('BEEP', supervisor.session.session_id, ctx.boot_id)
                             and (speech.mission_id, speech.lease_id) == (None, None)
                             and not ctx.local_motion_active and speech.received_at_robot <= ctx.now_robot
                             and supervisor.record_live_signal(replace(speech, received_at_robot=ctx.now_robot),
-                                                               offer_model=self._strategy is not None)):
+                                                               offer_model=offer_text)):
                         self.observations += 1
                     else:
                         self._mark('speech_stale')
@@ -415,7 +448,7 @@ class LiveLifeLoop:
                     {'scan_count': status['scan_count'], 'sectors_m': {k: status['sectors'][k] for k in SECTORS}})
                 period = self.factories.strategy_lidar_period_s
                 last_offer = supervisor.last_live_offer_at
-                offer_lidar = (self._strategy is not None and period is not None and
+                offer_lidar = (offer_text and period is not None and
                                (last_offer is None or ctx.now_robot - last_offer >= period))
                 self.observations += int(supervisor.record_live_signal(event, offer_model=offer_lidar))
             self._producer_step(ctx if eligible else None)
