@@ -130,8 +130,10 @@ Offline LifeLoop replay (default): `python scripts/run_beep_life_loop.py --outpu
 selects the host's passive observer (host-tested, not commissioned on BEEP).
 It polls `GET /mission`, journals bounded LiDAR summaries, and can attach to
 an independently started local mission without steering or cancelling it.
-It never starts motion, plays audio, or uses a configured camera/model on the
-CLI. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
+It never starts motion or plays audio, and uses no camera/model by default.
+`--hermes-strategy` opts in to advisory Codex text inference;
+`--gemini-er2-camera` explicitly opts in to screened Gemini snapshots and
+conflicts with `--no-cloud-vision`. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
 restore the same boot-bound session; do not share it with fixture or moving-eyes
 output. Only the canonical `ObserveOnlySupervisor` writes observations and the
 `CombinedCheckpoint` pair. If ownership, boot/map identity, or the journal and

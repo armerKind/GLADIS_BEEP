@@ -221,6 +221,13 @@ class SemanticMemory:
             result = "\n".join(lines)
             return result[:max_chars]
 
+    def speech_prompt_context(self) -> list[dict]:
+        """Bounded dialogue memory; no visual-trait fields or raw media."""
+        with self._lock:
+            return [{'source': 'confirmed_speech_memory',
+                     'heard': ' '.join(item['heard_text'].split())[:160]}
+                    for item in self.conversations[-3:]]
+
     def record_observation(self, perception: dict, *, session_id: str,
                            observed_at: float, place_label: str | None = None) -> None:
         """Persist validated confident sightings, not inferred cross-boot identity.

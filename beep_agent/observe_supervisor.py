@@ -7,6 +7,7 @@ explicitly rather than inventing an exactly-once state transition.
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import deque
 from dataclasses import dataclass, replace
 
 from .checkpoint import CombinedCheckpoint
@@ -58,6 +59,8 @@ class ObserveOnlySupervisor:
         self.hold_reason = None
         self.context: CoordinatorContext | None = None
         self.observing_since = None
+        self._recent_evidence = deque(maxlen=128)
+        self.last_live_offer_at = None
         self._check_alignment()
         if live:
             frames = [event.event_id for event in recorder._seen.values()
@@ -180,6 +183,8 @@ class ObserveOnlySupervisor:
                 self.observing_since = ctx.now_robot
             if not saved or previous_phase != self.phase:
                 self.model.clear_pending()
+                self._recent_evidence.clear()
+                self.last_live_offer_at = None
                 self._save_live(ctx)
         except SupervisorError as exc:
             self.hold(str(exc))
@@ -217,12 +222,26 @@ class ObserveOnlySupervisor:
             raise
         if offer_model:
             self._offer_live(event)
+        self._remember_live_evidence(event)
         return True
 
+    def _remember_live_evidence(self, event):
+        if self.model.live_summaries:
+            self._recent_evidence.append(event)
+
     def _offer_live(self, event):
+        ctx = self._live_context()
+        selected = {event.source: event.event_id}
+        if self.model.live_summaries:
+            for other in reversed(self._recent_evidence):
+                if (other.source not in selected and other.source in {'lidar', 'audio', 'camera'}
+                        and 0 <= event.acquired_at_robot - other.acquired_at_robot
+                        and ctx.now_robot - other.acquired_at_robot <= 8.):
+                    selected[other.source] = other.event_id
         sequence = self.recorder.journal.seal()['count']
         self.model.offer(ModelWindow(sequence, event.acquired_at_robot, event.map_epoch,
-                                     event.map_revision, (event.event_id,)))
+                                     event.map_revision, tuple(selected.values())))
+        self.last_live_offer_at = ctx.now_robot
 
     def accept_live_model(self, request, raw, *, discard=None):
         if self.context is None or self.phase not in {'stationary_observe', 'attached_observe'}:
@@ -304,6 +323,7 @@ class ObserveOnlySupervisor:
         if self.live:
             generation = self._save_live(context, appended=True)
             self._offer_live(event)
+            self._remember_live_evidence(event)
             return dict(event_id=event.event_id, checkpoint_generation=generation,
                         spatial_ready=False, motor_authority=False, dispatch_performed=False)
         self.model.offer(ModelWindow(self.session.world.sequence,

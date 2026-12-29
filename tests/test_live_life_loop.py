@@ -3,18 +3,24 @@ from concurrent.futures import Future
 from copy import deepcopy
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from beep_agent.events import EventEnvelope
 from beep_agent.live_life_loop import LiveLifeLoop, ProducerFactories, ReadOnlyBridge
+from beep_agent.live_producers import live_producer_factories
+from beep_agent.memory import SemanticMemory
 from beep_agent.observe_supervisor import ObserveOnlySupervisor
+from beep_eyes.gemini import GEMINI_ROBOTICS_ER2
+from PIL import Image
 from scripts import run_beep_life_loop
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'cap_confirmation_window0.json'
@@ -37,6 +43,7 @@ class FakeBridge:
         self.boot, self.revision = 'b', 3
         self.mission, self.lease = None, None
         self.paths = []
+        self.jpeg: bytes | None = None
 
     def set_owner(self, key):
         self.lease = 'l-' + key
@@ -53,6 +60,8 @@ class FakeBridge:
             raise AssertionError('observer attempted an HTTP write or unsupported read')
         self.paths.append(path)
         if path == '/frame.jpg':
+            if self.jpeg is not None:
+                return io.BytesIO(self.jpeg)
             raise TimeoutError('synthetic camera timeout')
         self.scan += 1
         status = dict(boot_id=self.boot, robot_monotonic_s=self.now, scan_seen=True, scan_count=self.scan,
@@ -89,6 +98,13 @@ class ManualJobs:
         body = proposal(prompt, identifier)
         future.set_result(body)
         return body
+
+    def run(self, lane):
+        future, producer, args = self.job(lane)
+        try:
+            future.set_result(producer(*args))
+        except Exception as exc:
+            future.set_exception(exc)
 
 
 class LiveLifeLoopTests(unittest.TestCase):
@@ -361,3 +377,174 @@ class LiveLifeLoopTests(unittest.TestCase):
         self.assertFalse(release.is_set())
         self.assertEqual(self.bridge.paths, ['/mission'] * 6)
         release.set()
+
+    def snapshot_jpeg(self, color):
+        data = io.BytesIO()
+        Image.new('RGB', (32, 24), color).save(data, format='JPEG')
+        return data.getvalue()
+
+    def fake_hermes(self, argv, **kwargs):
+        self.assertIn('--safe-mode', argv)
+        self.assertIn('--toolsets=', argv)
+        self.assertEqual(argv[argv.index('--provider') + 1], 'openai-codex')
+        self.assertEqual(argv[-2:], ['--query-file', '-'])
+        self.assertNotIn('GEMINI_API_KEY', kwargs['env'])
+        prompt = json.loads(kwargs['input'].split(b'Observation JSON:\n', 1)[1])
+        self.hermes.append(prompt)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(proposal(prompt, f'hermes-{len(self.hermes)}')).encode())
+
+    def fake_gemini(self, url, headers, body, timeout):
+        payload = json.loads(body)
+        self.assertNotIn('tools', payload)
+        self.assertEqual(len([p for p in payload['contents'][0]['parts'] if 'inlineData' in p]), 1)
+        self.assertEqual(headers['x-goog-api-key'], 'fake-gemini-only')
+        self.gemini.append(url)
+        perception = deepcopy(PERCEPTION)
+        perception['scene']['summary'] = 'SYNTHETIC_QUALITATIVE_VIEW'
+        perception['plan'] = {'goal': 'Observe only.', 'steps': []}
+        return {'candidates': [{'content': {'parts': [{'text': json.dumps(perception)}]}}]}
+
+    def test_codex_no_cloud_uses_lidar_speech_and_read_only_memory(self):
+        self.hermes = []
+        # Seed the durable world through the normal opt-in observer, then resume
+        # under the privacy latch. A restored visual summary must not escape.
+        vision = self.build(vision=True)
+        self.check_phase(vision, 'stationary_observe')
+        picture = deepcopy(PERCEPTION)
+        picture['scene']['summary'] = 'PRIVATE_OLD_VISUAL_SENTINEL'
+        self.jobs.camera(picture)
+        self.check_phase(vision, 'stationary_observe')
+        vision.close()
+        self.jobs = ManualJobs()
+        bank = self.root / 'speech.json'
+        memory = SemanticMemory(bank)
+        with (patch.object(memory, 'speech_prompt_context', return_value=[{'source': 'confirmed_speech_memory',
+                                                                            'heard': 'Remembered request'}]),
+              patch('beep_agent.memory.SemanticMemory', return_value=memory),
+              patch.dict(os.environ, {'GEMINI_API_KEY': 'must-not-forward'}),
+              patch('beep_eyes.gemini.GeminiVisionClient.from_environment',
+                    side_effect=AssertionError('Gemini credentials must not be resolved')) as forbidden):
+            loop = self.build(factories=live_producer_factories(hermes_strategy=True, gemini_er2_camera=True,
+                hermes_run=self.fake_hermes, memory_file=bank))
+            self.check_phase(loop, 'stationary_observe')  # initial LiDAR window
+            speech = self.speech(loop)
+            self.check_phase(loop, 'stationary_observe', speech=speech)
+            self.jobs.run('model')
+            self.check_phase(loop, 'stationary_observe')  # newer speech window supersedes
+            self.jobs.run('model')
+            report = self.check_phase(loop, 'stationary_observe')
+            forbidden.assert_not_called()
+        prompt = self.hermes[-1]
+        entries = prompt['window']['events']
+        self.assertEqual({row['source'] for row in entries}, {'lidar', 'audio'})
+        lidar, = [row for row in entries if row['source'] == 'lidar']
+        self.assertEqual(lidar['summary']['sectors_m']['front'], 1.)
+        self.assertEqual(set(prompt['window']['source_event_ids']), {row['event_id'] for row in entries})
+        self.assertTrue(all(row['fingerprint'] and row['mission_id'] is None for row in entries))
+        self.assertEqual(prompt['episodes'][0]['heard'], 'Remembered request')
+        self.assertNotIn('PRIVATE_OLD_VISUAL_SENTINEL', json.dumps(self.hermes))
+        self.assertEqual((report['goal_revision'], report['goal'], report['http_permission']), (1, 'explore', 'read_only'))
+        self.assertEqual(set(self.bridge.paths), {'/mission'})
+
+    def test_opt_in_er2_to_codex_across_exact_release(self):
+        self.hermes, self.gemini = [], []
+        self.bridge.jpeg = self.snapshot_jpeg('gray')
+        self.bridge.set_owner('a')
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only'}, clear=True):
+            loop = self.build(vision=True, factories=live_producer_factories(hermes_strategy=True, gemini_er2_camera=True,
+                hermes_run=self.fake_hermes, gemini_transport=self.fake_gemini))
+            first = self.check_phase(loop, 'attached_observe')
+            self.jobs.run('camera')
+            self.jobs.run('model')
+            self.check_phase(loop, 'attached_observe')
+            self.jobs.run('model')
+            report = self.check_phase(loop, 'attached_observe')
+            self.assertEqual(report['goal_revision'], 1)
+            self.bridge.release(receipt='r-a')
+            self.check_phase(loop, 'awaiting_release')
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('model')
+            self.check_phase(loop, 'stationary_observe', delta=10.)  # a new unowned snapshot may start
+            self.jobs.run('camera')
+            self.jobs.run('model')
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('model')
+            report = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(report['session_id'], first['session_id'])
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], ['r-a'])
+        visual = [prompt for prompt in self.hermes if any(e['source'] == 'camera' for e in prompt['window']['events'])]
+        self.assertEqual([prompt['owner']['lease_id'] for prompt in visual], ['l-a', None])
+        for prompt in visual:
+            self.assertEqual({e['source'] for e in prompt['window']['events']}, {'camera', 'lidar'})
+            self.assertIn('SYNTHETIC_QUALITATIVE_VIEW', json.dumps(prompt))
+        self.assertGreaterEqual(report['goal_revision'], 2)
+        self.assertEqual(self.gemini, [f'https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_ROBOTICS_ER2}:generateContent'] * 2)
+        self.assertEqual(self.bridge.paths.count('/frame.jpg'), 2)
+
+    def test_er2_lens_cap_blocks_upload_and_rest_override_is_explicit(self):
+        self.hermes, self.gemini = [], []
+        self.bridge.jpeg = self.snapshot_jpeg('black')
+        factories = live_producer_factories(gemini_er2_camera=True, gemini_transport=self.fake_gemini)
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only', 'BEEP_EYES_MODEL': 'gemini-fixture'}, clear=True):
+            loop = self.build(vision=True, factories=factories)
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('camera')
+            report = self.check_phase(loop, 'stationary_observe')
+            self.assertEqual(report['producer_outcomes']['camera_error'], 1)
+            self.assertEqual(self.gemini, [])
+            self.bridge.jpeg = self.snapshot_jpeg('gray')
+            self.check_phase(loop, 'stationary_observe', delta=10.)
+            self.jobs.run('camera')
+            self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(len(self.gemini), 1)
+        self.assertTrue(self.gemini[0].endswith('/models/gemini-fixture:generateContent'))
+
+    def test_real_producers_run_off_poll_thread_and_fail_without_bridge_writes(self):
+        entered_model, entered_camera = threading.Event(), threading.Event()
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+        def held_hermes(argv, **kwargs):
+            entered_model.set()
+            unblock.wait(5.)
+            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+        def held_vision(*_):
+            entered_camera.set()
+            unblock.wait(5.)
+            raise ValueError('synthetic provider failure')
+        self.bridge.jpeg = self.snapshot_jpeg('gray')
+        self.bridge.set_owner('a')
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-gemini-only'}, clear=True):
+            factories = live_producer_factories(hermes_strategy=True, gemini_er2_camera=True,
+                hermes_run=held_hermes, gemini_transport=held_vision)
+            loop = LiveLifeLoop(self.root, self.transport, no_cloud_vision=False,
+                                factories=factories, clock=lambda: self.bridge.now)
+            self.addCleanup(loop.close)
+            self.check_phase(loop, 'attached_observe')
+            self.assertTrue(entered_camera.wait(2.))
+            self.assertTrue(entered_model.wait(2.))
+            assert loop._camera_job is not None and loop._model_job is not None
+            camera, model = loop._camera_job.result, loop._model_job.result
+            for _ in range(20):
+                report = self.check_phase(loop, 'attached_observe')
+                assert loop._camera_job is not None and loop._model_job is not None
+                self.assertIs(loop._model_job.result, model)
+                self.assertIs(loop._camera_job.result, camera)
+            self.assertEqual(report['observations'], report['polls'])
+            self.assertEqual((report['producer_outcomes']['model_timeout'], report['producer_outcomes']['camera_timeout']), (1, 1))
+            unblock.set()
+            for future, error in ((camera, ValueError), (model, TimeoutError)):
+                with self.assertRaises(error):
+                    future.result(timeout=2.)
+            report = self.check_phase(loop, 'attached_observe')
+        self.assertEqual(report['goal_revision'], 0)
+        self.assertEqual(self.bridge.paths.count('/mission'), report['polls'])
+
+    def test_cli_rejects_conflicting_provider_flags_before_network(self):
+        argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),
+                '--bridge-url', 'http://fake.invalid', '--no-cloud-vision', '--gemini-er2-camera']
+        with (patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()) as stderr,
+              patch('beep_agent.live_life_loop.ReadOnlyBridge', side_effect=AssertionError('must not construct'))):
+            with self.assertRaises(SystemExit) as exc:
+                run_beep_life_loop.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn('conflicts with --no-cloud-vision', stderr.getvalue())

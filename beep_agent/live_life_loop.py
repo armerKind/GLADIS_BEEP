@@ -16,7 +16,7 @@ from math import isfinite
 from pathlib import Path
 import threading
 import time
-from typing import Generic, TypeVar
+from typing import Callable, Generic, TypeVar
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -142,6 +142,9 @@ class ProducerFactories:
     camera: object = None
     strategy: object = None
     vision_strategy: object = None
+    strategy_lidar_period_s: float | None = None
+    camera_period_s: float = 0.
+    memory_source: Callable[[], list[dict]] | None = None
 
     def build(self, bridge, *, no_cloud_vision):
         failures = []
@@ -227,6 +230,7 @@ class LiveLifeLoop:
         self._closed = False
         self._writer_thread = threading.get_ident()
         self._camera = self._strategy = None
+        self._next_camera_at = float('-inf')
         self._camera_job: _Job[tuple[CoordinatorContext, int]] | None = None
         self._model_job: _Job[ModelRequest] | None = None
         self.polls = self.observations = 0
@@ -268,7 +272,9 @@ class LiveLifeLoop:
             session = AgentSession(robot_id='BEEP', mission_id=None, boot_id=ctx.boot_id, created_at=ctx.now_robot)
             coordinator = GoalCoordinator(session)
         recorder = PhaseARecorder(session, self.journal, BridgeRevisionView(status))
-        model = StrategicModelSession(session, self.journal, lambda _: None)
+        model = StrategicModelSession(session, self.journal, lambda _: None,
+            live_summaries=self.factories.strategy_lidar_period_s is not None,
+            episodes_source=self.factories.memory_source)
         self.supervisor = ObserveOnlySupervisor(session, recorder, TacticalGate(session), model,
                                                 coordinator, self.checkpoint, live=True)
 
@@ -291,9 +297,11 @@ class LiveLifeLoop:
                 ctx.map_identity[:3], ctx.mission_id, ctx.lease_id) or ctx.now_robot - before.now_robot > 10.:
             self._mark('camera_stale')
             return
-        event = self._event(ctx, 'frame_acquired', 'camera', f'frame:{before.now_robot:.9f}', {},
-                            acquired=before.now_robot, snapshot_id=before.map_snapshot_id)
         try:
+            payload = ({'qualitative_summary': perception['scene']['summary'][:512]}
+                       if supervisor.model.live_summaries else {})
+            event = self._event(ctx, 'frame_acquired', 'camera', f'frame:{before.now_robot:.9f}', payload,
+                                acquired=before.now_robot, snapshot_id=before.map_snapshot_id)
             attention = TacticalEvent.from_dict(dict(schema_version=1, event_id='attention:' + event.event_id,
                 session_id=event.session_id, boot_id=ctx.boot_id, map_epoch=ctx.map_epoch,
                 map_revision=ctx.map_revision, mission_id=ctx.mission_id, lease_id=ctx.lease_id,
@@ -324,9 +332,11 @@ class LiveLifeLoop:
                         self._consume_camera(ctx, before, value)
                     else:
                         self._mark('camera_stale')
-        if self._camera is not None and self._camera_job is None and ctx is not None:
+        if (self._camera is not None and self._camera_job is None and ctx is not None
+                and now >= self._next_camera_at):
             self._camera_job = _Job((ctx, len(supervisor.session.execution['lease_history'])),
                                     self.submit(self._camera), now + self.timeout_s)
+            self._next_camera_at = now + self.factories.camera_period_s
 
         job = self._model_job
         if job is not None:
@@ -342,11 +352,21 @@ class LiveLifeLoop:
             request = supervisor.model.begin_request(current_map=lambda: (ctx.map_epoch, ctx.map_revision))
             if isinstance(request, ModelRequest):
                 prompt = deepcopy(request.context)
-                if self.no_cloud_vision:
-                    # Even a restored checkpoint from an opted-in run must not
-                    # route its prior visual summaries/tracks to this provider.
+                if self.no_cloud_vision or supervisor.model.live_summaries:
+                    # The production prompt gets only journal-linked visual
+                    # summaries, never mutable or restored visual tracks.
                     prompt['world'] = {'sequence': prompt['world']['sequence']}
-                    prompt['current_goal'] = None
+                    goal = prompt['current_goal']
+                    prompt['current_goal'] = {'name': goal['name']} if goal else None
+                    if self.no_cloud_vision:
+                        prompt['places'] = []
+                        prompt.pop('semantic_memory', None)
+                        window = prompt['window']
+                        window['events'] = [row for row in window['events'] if row['source'] in {'lidar', 'audio'}]
+                        window['source_event_ids'] = [row['event_id'] for row in window['events']]
+                        if not window['events']:
+                            supervisor.accept_live_model(request, None, discard='privacy_filtered')
+                            return
                 self._model_job = _Job(request, self.submit(self._strategy, prompt), now + self.timeout_s)
 
     def poll(self, *, speech: EventEnvelope | None = None):
@@ -393,7 +413,11 @@ class LiveLifeLoop:
                         self._mark('speech_stale')
                 event = self._event(ctx, 'lidar_observation', 'lidar', f'lidar:{status["scan_count"]}',
                     {'scan_count': status['scan_count'], 'sectors_m': {k: status['sectors'][k] for k in SECTORS}})
-                self.observations += int(supervisor.record_live_signal(event))
+                period = self.factories.strategy_lidar_period_s
+                last_offer = supervisor.last_live_offer_at
+                offer_lidar = (self._strategy is not None and period is not None and
+                               (last_offer is None or ctx.now_robot - last_offer >= period))
+                self.observations += int(supervisor.record_live_signal(event, offer_model=offer_lidar))
             self._producer_step(ctx if eligible else None)
             if supervisor.hold_reason:
                 self._freeze(supervisor.hold_reason)

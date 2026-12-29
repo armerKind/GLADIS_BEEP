@@ -32,7 +32,7 @@ Legacy fixture and moving-eyes checkpoint formats are not silently migrated.
 
 ## Optional producers (host composition only)
 
-The CLI ships with no camera or model provider. LiDAR summaries are passive
+The CLI starts with no camera or model provider. LiDAR summaries are passive
 and distinct from perception, and the CLI has no microphone or speaker path.
 Host callers can inject consented, unowned speech evidence as an `EventEnvelope`
 (no raw audio or transcript) and use `ProducerFactories` for optional producers.
@@ -42,6 +42,29 @@ metric pose is inferred. `--no-cloud-vision` prevents constructing camera and
 vision-strategy producers; a separately injected nonvision strategy does not
 receive restored visual world data. Factories are trusted composition hooks,
 not a sandbox for third-party code or permission to upload images.
+
+- `--hermes-strategy` uses an isolated, tool-free `hermes chat` one-shot turn
+  with `openai-codex`, not a resumed Telegram chat or a second durable goal
+  store. The default Codex model is `gpt-6.2-sol`; `--hermes-model` and
+  `--hermes-profile` select the turn only and do not rewrite Hermes settings.
+  The text prompt uses bounded journal-linked evidence, and goal admission
+  stays with the supervisor. `--memory-file` optionally sends a bounded
+  excerpt of confirmed speech memory; no visual-trait fields are sent and
+  the file is not written. An ambiguous Hermes exit quarantines that adapter
+  for the run, rather than retrying a potentially active remote turn.
+- `--gemini-er2-camera` permits one locally screened JPEG per snapshot to the
+  Gemini `generateContent` inference API. This is separate from BEEP's read-only
+  HTTP interface. It uses `gemini-robotics-er-2-preview`, honors a compatible
+  `BEEP_EYES_MODEL` override, and resolves `GEMINI_API_KEY` or `GOOGLE_API_KEY`
+  only when the camera factory is enabled. No tools or action intent are
+  accepted. The streaming preview is not a REST override; a future Live API
+  analyzer can implement the same `analyze_frame` contract.
+- The flags are independent. `--no-cloud-vision` rejects the camera flag and
+  leaves Codex with LiDAR, consented speech and optionally speech memory.
+  Opting in to the camera does **not** make a lens visibility check a consent
+  check. Only enable image transfer in an authorized setting under applicable
+  [provider terms](https://ai.google.dev/gemini-api/terms). Neither provider was
+  called during offline verification.
 
 Workers only return data; they never read or write the session or mission
 lifecycle. At most one strategic request runs at a time; the newest pending

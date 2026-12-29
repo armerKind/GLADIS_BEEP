@@ -18,6 +18,25 @@ from .journal import EventJournal, JournalError
 from .session import AgentSession
 from .strategy import GoalProposal, StrategicOwner, StrategyError
 
+LIDAR_SECTORS = ('front', 'front_left', 'front_right', 'left', 'right', 'rear')
+
+
+def _live_summary(event):
+    """Only these bounded journal fields may reach a live strategic provider."""
+    payload = event.payload
+    if (event.source, event.event_kind) == ('lidar', 'lidar_observation'):
+        sectors = payload.get('sectors_m')
+        if isinstance(sectors, dict) and all(type(sectors.get(k)) in (int, float)
+                and isfinite(sectors[k]) and sectors[k] > 0 for k in LIDAR_SECTORS):
+            return {'sectors_m': {k: sectors[k] for k in LIDAR_SECTORS}}
+    if (event.source, event.event_kind) == ('audio', 'speech_evidence') and payload.get('consented') is True:
+        return {'consented_speech_detected': True}  # no transcript, audio or identity
+    if (event.source, event.event_kind) == ('camera', 'frame_acquired'):
+        summary = payload.get('qualitative_summary')
+        if isinstance(summary, str):
+            return {'qualitative_summary': summary[:512]}
+    return {}
+
 
 class AdapterError(ValueError):
     pass
@@ -72,7 +91,8 @@ class StrategicModelSession:
     def __init__(self, session: AgentSession, journal: EventJournal,
                  provider: Callable[[dict], dict | None], *,
                  episodes_source: Callable[[], list[dict]] | None = None,
-                 places_source: Callable[[], list[dict]] | None = None):
+                 places_source: Callable[[], list[dict]] | None = None,
+                 live_summaries=False):
         if (not isinstance(session, AgentSession) or session.boot_id is None
                 or not isinstance(journal, EventJournal) or not callable(provider)
                 or (episodes_source is not None and not callable(episodes_source))
@@ -81,6 +101,7 @@ class StrategicModelSession:
         self.session, self.journal, self.provider = session, journal, provider
         self.episodes_source = episodes_source or (lambda: [])
         self.places_source = places_source or (lambda: [])
+        self.live_summaries = live_summaries
         self.owner = StrategicOwner(session)
         self._lock = threading.RLock()
         self._in_flight: ModelRequest | None = None
@@ -122,6 +143,9 @@ class StrategicModelSession:
                 acquired_at_robot=event.acquired_at_robot,
                 timestamp_quality=event.timestamp_quality,
                 fingerprint=sha256(encoded).hexdigest())
+            if self.live_summaries:
+                result[event_id].update(summary=_live_summary(event), mission_id=event.mission_id,
+                    lease_id=event.lease_id, map_snapshot_id=event.map_snapshot_id)
         return result
 
     def offer(self, window: ModelWindow) -> None:
@@ -170,11 +194,12 @@ class StrategicModelSession:
                     map_epoch=window.map_epoch, map_revision=window.map_revision,
                     source_event_ids=list(window.source_event_ids),
                     # No full media/person payload enters the model by default.
-                    events=[dict(event_id=i, source=evidence[i]['source'],
-                                 event_kind=evidence[i]['event_kind'],
-                                 acquired_at_robot=evidence[i]['acquired_at_robot'],
-                                 timestamp_quality=evidence[i]['timestamp_quality'])
+                    events=[dict(event_id=i, **{k: deepcopy(v) for k, v in evidence[i].items()
+                                                if k != 'fingerprint' or self.live_summaries})
                             for i in window.source_event_ids])
+                if self.live_summaries:
+                    context['owner'] = dict(mission_id=self.session.mission_id,
+                                            lease_id=self.session.execution['lease_id'])
                 self._in_flight = ModelRequest(window, evidence, context, self._owner_identity())
                 return self._in_flight
 
