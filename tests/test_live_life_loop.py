@@ -21,8 +21,10 @@ from beep_agent.live_producers import live_producer_factories
 from beep_agent.memory import SemanticMemory
 from beep_agent.observe_supervisor import ObserveOnlySupervisor
 from beep_eyes.gemini import GEMINI_ROBOTICS_ER2, GeminiVisionClient
+from beep_eyes.gemini_streaming import GeminiLiveSession
 from PIL import Image
 from scripts import run_beep_life_loop
+from test_eyes_gemini_streaming import FakeLiveConnector, FakeLiveSocket, text_chunks
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'cap_confirmation_window0.json'
 PERCEPTION = json.loads(FIXTURE.read_text())['response']
@@ -682,6 +684,109 @@ class LiveLifeLoopTests(unittest.TestCase):
         self.assertEqual(report['goal_revision'], 0)
         self.assertEqual(len(self.jobs.jobs), 1)  # No inference job created, including text fallback.
         self.assertEqual(self.bridge.paths.count('/frame.jpg'), 1)
+
+    def test_live_stream_fences_old_reply_and_admits_after_exact_release(self):
+        contexts = []
+
+        def respond(text):
+            packet = json.loads(text.split('Observation JSON:\n', 1)[1])
+            context = packet['context']
+            contexts.append(context)
+            self.assertEqual({e['source'] for e in context['window']['events']}, {'camera', 'lidar'})
+            return text_chunks(json.dumps({**packet['bindings'], 'goal_name': 'observe',
+                'source_event_ids': context['window']['source_event_ids'], 'reason': 'Observe the current snapshot.'}))
+
+        old, new = FakeLiveSocket(respond), FakeLiveSocket(respond)
+        connect = FakeLiveConnector(old, new)
+        self.bridge.jpeg = self.snapshot_jpeg('gray')
+        self.bridge.set_owner('a')
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-live-key'}, clear=True):
+            loop = self.build(vision=True, factories=live_producer_factories(gemini_er2_streaming=True,
+                streaming_connect=connect, streaming_clock=lambda: self.bridge.now))
+            initial = self.check_phase(loop, 'attached_observe')
+            self.jobs.run('camera')
+            self.check_phase(loop, 'attached_observe')
+            self.jobs.run('model')
+            self.bridge.release(receipt='r-a')
+            self.assertEqual(self.check_phase(loop, 'awaiting_release')['goal_revision'], 0)
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('camera')
+            self.check_phase(loop, 'stationary_observe')
+            self.jobs.run('model')
+            final = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(final['session_id'], initial['session_id'])
+        self.assertEqual((initial['goal_revision'], final['goal_revision'], final['goal']), (0, 1, 'observe'))
+        self.assertEqual(final['producer_outcomes'], {'model_stale': 1, 'model_admitted': 1})
+        assert loop.supervisor is not None
+        self.assertEqual(loop.supervisor.coordinator.to_dict()['release_ids'], ['r-a'])
+        self.assertEqual([p['owner']['lease_id'] for p in contexts], ['l-a', None])
+        for socket in (old, new):
+            frame = socket.sent[1]['realtimeInput']['video']
+            self.assertEqual(base64.b64decode(frame['data']), self.bridge.jpeg)
+        self.assertEqual(self.bridge.paths.count('/frame.jpg'), 2)
+        self.assertTrue(old.closed.is_set())
+        loop.close()
+        self.assertTrue(new.closed.is_set())
+
+    def test_live_stream_covered_or_corrupt_frame_never_connects(self):
+        connect = FakeLiveConnector()
+        with patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-live-key'}, clear=True):
+            loop = self.build(vision=True, factories=live_producer_factories(gemini_er2_streaming=True,
+                streaming_connect=connect))
+            for frame in (self.snapshot_jpeg('black'), b'broken JPEG'):
+                self.bridge.jpeg = frame
+                self.check_phase(loop, 'stationary_observe', delta=1.)
+                self.jobs.run('camera')
+                report = self.check_phase(loop, 'stationary_observe')
+        self.assertEqual(report['producer_outcomes'], {'camera_error': 2})
+        self.assertEqual(report['goal_revision'], 0)
+        self.assertEqual(connect.calls, 0)
+        self.assertEqual(len(self.jobs.jobs), 2)
+
+    def test_live_stream_faults_do_not_block_poll_and_close_cancels_pending_read(self):
+        self.bridge.jpeg = self.snapshot_jpeg('gray')
+        for kind, packets in (('disconnect', [ConnectionError('fake drop')]),
+                              ('invalid', text_chunks('not JSON')), ('timeout', []), ('close', [])):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as root:
+                socket = FakeLiveSocket(lambda _: packets)
+                connect = FakeLiveConnector(socket)
+                with patch.object(GeminiLiveSession, 'from_environment', side_effect=lambda **kw:
+                                  GeminiLiveSession('fake-live-key', timeout_s=.3 if kind == 'timeout' else 4., **kw)):
+                    with LiveLifeLoop(Path(root), self.transport, no_cloud_vision=False,
+                                     factories=live_producer_factories(gemini_er2_streaming=True,
+                                         streaming_connect=connect), clock=lambda: self.bridge.now) as loop:
+                        self.check_phase(loop, 'stationary_observe', delta=.01)
+                        assert loop._camera_job is not None
+                        loop._camera_job.result.result(timeout=2.)
+                        report = self.check_phase(loop, 'stationary_observe', delta=.01)
+                        assert loop._model_job is not None
+                        worker = loop._model_job.result
+                        if kind in {'timeout', 'close'}:
+                            self.assertTrue(socket.awaiting.wait(2.))
+                        for _ in range(5):
+                            report = self.check_phase(loop, 'stationary_observe', delta=.01)
+                        self.assertEqual(report['goal_revision'], 0)
+                        if kind != 'close':
+                            with self.assertRaises((TimeoutError, RuntimeError)):
+                                worker.result(timeout=2.)
+                            report = self.check_phase(loop, 'stationary_observe', delta=.01)
+                            outcome = 'model_timeout' if kind == 'timeout' else 'model_error'
+                            self.assertEqual(report['producer_outcomes'].get(outcome), 1)
+                self.assertTrue(socket.closed.is_set())
+                self.assertTrue(worker.done() or kind == 'close')
+        self.assertEqual(set(self.bridge.paths), {'/mission', '/frame.jpg'})
+
+    def test_live_stream_cli_conflicts_fail_before_bridge_or_credentials(self):
+        for conflict in ('--no-cloud-vision', '--gemini-er2-camera', '--gemini-strategy', '--hermes-strategy'):
+            with self.subTest(conflict=conflict):
+                argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),
+                        '--bridge-url', 'http://fake.invalid', '--gemini-er2-streaming', conflict]
+                with (patch.object(sys, 'argv', argv), redirect_stderr(io.StringIO()),
+                      patch('beep_agent.live_life_loop.ReadOnlyBridge', side_effect=AssertionError('bridge access')),
+                      patch.object(GeminiLiveSession, 'from_environment', side_effect=AssertionError('credential lookup'))):
+                    with self.assertRaises(SystemExit) as exc:
+                        run_beep_life_loop.main()
+                self.assertEqual(exc.exception.code, 2)
 
     def test_cli_rejects_conflicting_provider_flags_before_network(self):
         argv = ['run_beep_life_loop.py', '--live-observe-only', '--output-root', str(self.root),

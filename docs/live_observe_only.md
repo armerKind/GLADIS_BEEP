@@ -68,6 +68,20 @@ not a sandbox for third-party code or permission to upload images.
   Gemini producer needs `GEMINI_API_KEY` or `GOOGLE_API_KEY`; text-only strategy
   uses that key for text inference, not for camera access. The streaming
   preview is not a REST override.
+- `--gemini-er2-streaming` selects `gemini-robotics-er-2-streaming-preview`
+  directly via the Gemini Live WebSocket. It conflicts with `--no-cloud-vision`,
+  `--gemini-er2-camera`, and both other strategy flags. Install
+  `requirements-eyes.txt` for the WebSocket client. A background worker sends
+  one locally screened JPEG and a LiDAR/context heartbeat at up to 1 FPS,
+  waiting for a complete turn before taking the next frame. There is no frame
+  backlog or replay after a disconnect. The socket rotates across identity,
+  map and exact lease changes and is closed on observer exit. Provider failures
+  back off, and the next eligible turn uses current evidence. Only text output
+  is enabled, with no tool declarations, no action steps and no audio input.
+  The Live API does not offer a constrained JSON decoder; locally validated,
+  camera-citing `GoalProposal` objects go to the same canonical writer and
+  unchanged 10 s evidence fence. Test with synthetic media first; enabling a
+  longer stream of real camera data needs separate authorization.
 - `--memory-file` gives either strategy an optional bounded excerpt of
   confirmed speech memory. No visual-trait fields are sent; the file is not
   written. `--no-cloud-vision` rejects the camera flag and strips any restored

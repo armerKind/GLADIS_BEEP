@@ -135,7 +135,9 @@ It never starts motion or plays audio, and uses no camera/model by default.
 spawning Hermes. It is text-only unless `--gemini-er2-camera` explicitly opts
 in to screened snapshots in the same request. The camera flag conflicts with
 `--no-cloud-vision`. `--hermes-strategy` remains a mutually exclusive legacy
-comparison. Use `--max-polls` to bound a run. Reuse its dedicated output directory to
+comparison. `--gemini-er2-streaming` is a separate opt-in for the Gemini Live
+WebSocket, with screened snapshot heartbeats at up to 1 FPS. Use `--max-polls`
+to bound a run. Reuse its dedicated output directory to
 restore the same boot-bound session; do not share it with fixture or moving-eyes
 output. Only the canonical `ObserveOnlySupervisor` writes observations and the
 `CombinedCheckpoint` pair. If ownership, boot/map identity, or the journal and

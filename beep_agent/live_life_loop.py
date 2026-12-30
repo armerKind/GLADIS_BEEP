@@ -261,12 +261,19 @@ class LiveLifeLoop:
         self.close()
 
     def close(self):
+        if self._closed:
+            return
         self._closed = True
-        self._writer.close()
         # Running jobs hold only detached input and cannot commit anything.
-        for job in (self._camera_job, self._model_job):
-            if job is not None:
-                job.result.cancel()
+        try:
+            for job in (self._camera_job, self._model_job):
+                if job is not None:
+                    job.result.cancel()
+            close_strategy = getattr(self._strategy, 'close', None)
+            if callable(close_strategy):
+                close_strategy()
+        finally:
+            self._writer.close()
 
     def _mark(self, key):
         self.outcomes[key] = self.outcomes.get(key, 0) + 1

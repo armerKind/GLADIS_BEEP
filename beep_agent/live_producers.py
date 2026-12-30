@@ -14,6 +14,7 @@ from .strategy import GoalProposal
 
 if TYPE_CHECKING:
     from beep_eyes.gemini import GeminiVisionClient
+    from beep_eyes.gemini_streaming import GeminiLiveSession
 
 DEFAULT_HERMES_MODEL = 'gpt-6.2-sol'
 MAX_PROMPT_BYTES = 16_384
@@ -55,21 +56,24 @@ class ProducerError(RuntimeError):
 
 
 @dataclass
-class GeminiDirectStrategy:
-    """One bounded HTTP turn; the local supervisor remains the only goal writer."""
-    client: GeminiVisionClient
-    with_snapshot: bool = False
+class _GoalTurn:
+    """Common evidence binding for the REST and Live provider transports."""
+    prompt: str
+    bindings: dict
+    allowed_ids: set[str]
+    frames: list[str]
 
-    def __call__(self, context: dict, jpeg: bytes | None = None) -> dict:
+    @classmethod
+    def prepare(cls, context: dict, jpeg: bytes | None, *, with_snapshot: bool) -> _GoalTurn:
         window = context['window']
         events = window['events']
         frames = [e['event_id'] for e in events if e['source'] == 'camera']
-        allowed = {'lidar', 'audio', 'camera'} if self.with_snapshot else {'lidar', 'audio'}
+        allowed = {'lidar', 'audio', 'camera'} if with_snapshot else {'lidar', 'audio'}
         if (not events or any(e['source'] not in allowed for e in events)
                 or set(window['source_event_ids']) != {e['event_id'] for e in events}
-                or (self.with_snapshot and (jpeg is None or len(frames) != 1 or
+                or (with_snapshot and (jpeg is None or len(frames) != 1 or
                     not any(e['source'] == 'lidar' for e in events)))
-                or (not self.with_snapshot and jpeg is not None)):
+                or (not with_snapshot and jpeg is not None)):
             raise ProducerError('Gemini strategy received a mismatched evidence window')
         issued_at = window['acquired_at_robot']
         bindings = dict(schema_version=1, proposal_id=f"live-{window['sequence']}",
@@ -88,13 +92,43 @@ class GeminiDirectStrategy:
                          allow_nan=False, separators=(',', ':')))
         if len(prompt.encode('utf-8')) > MAX_PROMPT_BYTES:
             raise ProducerError('strategic prompt exceeds size limit')
-        raw = self.client.generate_proposal_json(prompt, _GOAL_SCHEMA, jpeg=jpeg, max_reply_bytes=MAX_REPLY_BYTES)
+        return cls(prompt, bindings, set(window['source_event_ids']), frames)
+
+    def validate(self, raw) -> dict:
         reply = GoalProposal.from_dict(raw)
         citations = set(reply.source_event_ids)
-        if (any(raw[key] != value for key, value in bindings.items()) or reply.goal_name not in _ADVISORY_GOALS
-                or not citations or not citations <= set(window['source_event_ids']) or not set(frames) <= citations):
+        if (any(raw[key] != value for key, value in self.bindings.items()) or reply.goal_name not in _ADVISORY_GOALS
+                or not citations or not citations <= self.allowed_ids or not set(self.frames) <= citations):
             raise ProducerError('Gemini returned an unsupported goal or unbound evidence')
         return reply.to_dict()
+
+
+@dataclass
+class GeminiDirectStrategy:
+    """One bounded HTTP turn; the local supervisor remains the only goal writer."""
+    client: GeminiVisionClient
+    with_snapshot: bool = False
+
+    def __call__(self, context: dict, jpeg: bytes | None = None) -> dict:
+        turn = _GoalTurn.prepare(context, jpeg, with_snapshot=self.with_snapshot)
+        raw = self.client.generate_proposal_json(turn.prompt, _GOAL_SCHEMA, jpeg=jpeg, max_reply_bytes=MAX_REPLY_BYTES)
+        return turn.validate(raw)
+
+
+@dataclass
+class GeminiStreamingStrategy:
+    """A persistent Live socket with typed, camera-citing advisory replies."""
+    session: GeminiLiveSession
+
+    def __call__(self, context: dict, jpeg: bytes) -> dict | None:
+        turn = _GoalTurn.prepare(context, jpeg, with_snapshot=True)
+        b, owner = turn.bindings, context['owner']
+        scope = (b['session_id'], b['boot_id'], b['map_epoch'], b['map_revision'], owner['mission_id'], owner['lease_id'])
+        # Live has no constrained decoder: instruct JSON and validate locally.
+        return self.session.propose(turn.prompt, jpeg, scope=scope, validate=turn.validate)
+
+    def close(self):
+        self.session.close()
 
 
 @dataclass
@@ -173,11 +207,15 @@ class CameraPerception:
 
 
 def live_producer_factories(*, hermes_strategy=False, gemini_strategy=False, gemini_er2_camera=False,
+                            gemini_er2_streaming=False,
                             hermes_model=DEFAULT_HERMES_MODEL, hermes_profile=None,
-                            memory_file: Path | None = None, hermes_run=None, gemini_transport=None):
+                            memory_file: Path | None = None, hermes_run=None, gemini_transport=None,
+                            streaming_connect=None, streaming_clock=None):
     """Only ProducerFactories.build may construct the selected provider clients."""
-    if hermes_strategy and gemini_strategy:
+    if sum((hermes_strategy, gemini_strategy, gemini_er2_streaming)) > 1:
         raise ValueError('only one live strategy producer may be selected')
+    if gemini_er2_streaming and gemini_er2_camera:
+        raise ValueError('only one live camera producer may be selected')
 
     def hermes():
         return HermesCodexStrategy(model=hermes_model, profile=hermes_profile,
@@ -195,15 +233,29 @@ def live_producer_factories(*, hermes_strategy=False, gemini_strategy=False, gem
         client.frame_model()  # reject REST-incompatible overrides before any capture
         return CameraPerception(read_visible_jpeg, client)
 
+    def streaming():
+        from beep_eyes.gemini_streaming import GeminiLiveSession
+        kwargs = {}
+        if streaming_connect is not None:
+            kwargs['connect'] = streaming_connect
+        if streaming_clock is not None:
+            kwargs['clock'] = streaming_clock
+        return GeminiStreamingStrategy(GeminiLiveSession.from_environment(**kwargs))
+
     def memory():
         if memory_file is None:
             return []
         from .memory import SemanticMemory
         return SemanticMemory(memory_file).speech_prompt_context()
 
+    snapshot = None
+    if gemini_er2_streaming:
+        snapshot = streaming
+    elif gemini_er2_camera and gemini_strategy:
+        snapshot = lambda: direct(with_snapshot=True)
     return ProducerFactories(strategy=direct if gemini_strategy else hermes if hermes_strategy else None,
-        snapshot_strategy=(lambda: direct(with_snapshot=True)) if gemini_er2_camera and gemini_strategy else None,
+        snapshot_strategy=snapshot,
         camera=camera if gemini_er2_camera and not gemini_strategy else None,
-        strategy_lidar_period_s=10. if hermes_strategy or gemini_strategy else None,
-        camera_period_s=10. if gemini_er2_camera else 0.,
+        strategy_lidar_period_s=10. if hermes_strategy or gemini_strategy or gemini_er2_streaming else None,
+        camera_period_s=1. if gemini_er2_streaming else 10. if gemini_er2_camera else 0.,
         memory_source=memory if memory_file is not None else None)
