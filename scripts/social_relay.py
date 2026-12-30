@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Host-side Telegram relay: keyless Sonia synthesis -> Jupyter -> Pi speaker.
+"""Host-side Telegram relay with explicit robot or Telegram voice output.
 
-Operator supplies one actual Telegram transcript and GLADIS reply. No chat API,
-mic capture, motor command or automatic retry. The Pi owns memory and playback.
+Operator supplies a stable incoming ID, transcript and GLADIS reply. Robot
+audio goes only through fenced bridge HTTP; Jupyter is for memory, not audio.
 """
 from __future__ import annotations
 import argparse
 import asyncio
 import base64
 import hashlib
-import io
 import json
+import math
 import os
+import tempfile
 import time
 import uuid
-from contextlib import redirect_stdout
 from pathlib import Path
 
 import websockets
@@ -23,7 +23,8 @@ import websockets
 os.environ.setdefault('BEEP_HOST', '100.100.141.33')
 from scripts.jupyter_deploy_bridge import BASE, HOST, login
 from beep_agent.memory import SemanticMemory
-from scripts.run_social_voice import edge_sonia, parse_args as social_args, speak_turn, voice_for_language
+from scripts.run_social_voice import (UPSTREAM_STAMPS, add_turn_options, speak_turn,
+                                      validate_speech_route, voice_for_language)
 
 PI_SCRIPT = '/home/pi/beep_social/scripts/run_social_voice.py'
 PI_MEMORY = '/home/pi/beep_social/memory_bank.json'
@@ -31,10 +32,9 @@ HOST_MEMORY = Path.home() / '.hermes/profiles/sol/beep_memory_bank.json'
 
 def direct_turn(session, xsrf, args) -> dict:
     """Audio uses bridge HTTP; Jupyter carries only the small memory snapshot."""
-    if not args.heard_text or not args.reply:
-        raise ValueError('--heard-text and --reply required for --speak')
-    language = getattr(args, 'language', 'en')
-    voice = voice_for_language(language, getattr(args, 'tts_voice', None))
+    validate_speech_route(args)
+    if args.sink != 'robot_speaker':
+        raise ValueError('direct bridge delivery requires robot_speaker')
     url = BASE + '/api/contents/beep_social/memory_bank.json?content=1'
     prior = session.get(url, timeout=9)
     if prior.status_code != 200:
@@ -43,22 +43,20 @@ def direct_turn(session, xsrf, args) -> dict:
     baseline = hashlib.sha256(original).digest()
     if HOST_MEMORY.exists() and hashlib.sha256(HOST_MEMORY.read_bytes()).digest() != baseline:
         raise RuntimeError('host/Pi semantic memory differs; reconcile before playback')
-    HOST_MEMORY.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(HOST_MEMORY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'wb') as out:
-        out.write(original)
-    cli = ['--speak', '--memory-file', str(HOST_MEMORY), '--bridge-url', args.bridge_url,
-           '--heard-text', args.heard_text, '--reply', args.reply,
-           '--speaker-gain', str(args.speaker_gain), '--language', language,
-           '--tts-voice', voice]
-    if args.person_id:
-        cli += ['--person-id', args.person_id]
-    if args.memory_updates_json:
-        cli += ['--memory-updates-json', args.memory_updates_json]
-    capture = io.StringIO()
-    with redirect_stdout(capture):
-        speak_turn(SemanticMemory(HOST_MEMORY), social_args(cli))
-    receipt = json.loads(capture.getvalue())
+    if HOST_MEMORY.exists():
+        bank = SemanticMemory(HOST_MEMORY)
+    else:
+        # Load the Pi baseline without writing the real host bank. An ambiguous
+        # turn must not create or touch either bank.
+        with tempfile.TemporaryDirectory(prefix='beep-memory-baseline-') as tmp:
+            path = Path(tmp) / 'bank.json'
+            path.write_bytes(original)
+            bank = SemanticMemory(path)
+        bank.path = HOST_MEMORY
+    receipt = {}
+    speak_turn(bank, args, report=receipt.update)
+    if receipt.get('audio_confirmed') is not True or receipt.get('memory_written') is not True:
+        return receipt
     # This is the commit to Pi, not audio transport. Never overwrite a bank
     # that changed independently while BEEP spoke.
     current = session.get(url, timeout=9)
@@ -77,12 +75,11 @@ def direct_turn(session, xsrf, args) -> dict:
     if hashlib.sha256(check.json()['content'].encode()).digest() != hashlib.sha256(fresh.encode()).digest():
         raise RuntimeError('Pi semantic memory upload readback differs')
     conversations = json.loads(check.json()['content'])['conversations']
-    if not conversations or conversations[-1]['heard_text'] != args.heard_text or conversations[-1]['spoken_reply'] != args.reply:
+    if (not conversations or conversations[-1]['heard_text'] != ' '.join(args.heard_text.split())
+            or conversations[-1]['spoken_reply'] != ' '.join(args.reply.split())):
         raise RuntimeError('Pi final conversation differs from delivered turn')
     receipt['memory_sync_s'] = round(time.perf_counter() - started, 3)
     receipt['verified_conversation_count'] = len(conversations)
-    receipt['language'] = language
-    receipt['tts_voice'] = voice
     return receipt
 
 async def execute(session, xsrf, code: str, *, timeout=55) -> dict:
@@ -122,84 +119,32 @@ async def execute(session, xsrf, code: str, *, timeout=55) -> dict:
         session.delete(BASE + '/api/kernels/' + kernel, headers=headers, timeout=8).raise_for_status()
 
 def relay(args) -> dict:
-    session, xsrf = login()
-    if getattr(args, 'bridge_url', None) and not args.read_context:
-        return direct_turn(session, xsrf, args)
     if args.read_context:
+        session, xsrf = login()
         payload = {'mode': 'read', 'person_id': args.person_id}
         return asyncio.run(execute(session, xsrf, remote_code(payload)))
-    if not args.heard_text or not args.reply:
-        raise ValueError('--heard-text and --reply required for --speak')
-    if len(args.heard_text) > 500 or len(args.reply) > 240:
-        raise ValueError('turn text exceeds bounded memory or speech limits')
-    updates = json.loads(args.memory_updates_json) if args.memory_updates_json else None
-    # Keyless Edge TTS on the host; no chat/OpenAI API key.
-    language = getattr(args, 'language', 'en')
-    voice = voice_for_language(language, getattr(args, 'tts_voice', None))
-    audio = edge_sonia(args.reply, voice)
-    if not 0 < len(audio) <= 2_000_000:
-        raise RuntimeError('Edge TTS returned invalid or oversized audio')
-    name = 'relay-' + uuid.uuid4().hex + '.mp3'
-    url = BASE + '/api/contents/beep_social/' + name
-    headers = {'X-XSRFToken': xsrf, 'Content-Type': 'application/json'}
-    try:
-        uploaded = session.put(url, headers=headers,
-            json={'type': 'file', 'format': 'base64',
-                  'content': base64.b64encode(audio).decode()}, timeout=18)
-        uploaded.raise_for_status()
-        check = session.get(url + '?content=1', timeout=12)
-        check.raise_for_status()
-        readback = base64.b64decode(check.json()['content'])
-        if hashlib.sha256(readback).digest() != hashlib.sha256(audio).digest():
-            raise RuntimeError('Pi TTS upload readback differs')
-        payload = {'mode': 'speak', 'heard': args.heard_text, 'reply': args.reply,
-                   'person_id': args.person_id, 'updates': updates,
-                   'gain': args.speaker_gain,
-                   'audio_file': '/home/pi/beep_social/' + name}
-        return asyncio.run(execute(session, xsrf, remote_code(payload)))
-    finally:
-        # Unlink rather than Jupyter's delete-to-trash: MP3 is ephemeral.
-        try:
-            cleanup = '''from pathlib import Path
-import json
-p=Path(%r)
-p.unlink(missing_ok=True)
-print(json.dumps({'removed': not p.exists()}))
-''' % ('/home/pi/beep_social/' + name,)
-            outcome = asyncio.run(execute(session, xsrf, cleanup))
-            if not outcome.get('removed'):
-                raise RuntimeError('Pi temporary audio cleanup failed')
-            absent = session.get(url + '?content=0', timeout=8)
-            if absent.status_code != 404:
-                raise RuntimeError('Pi temporary audio still visible')
-        except Exception:
-            # Best-effort fallback; operator must inspect if the transport broke.
-            session.delete(url, headers=headers, timeout=8)
-            raise
+    validate_speech_route(args)
+    if args.sink == 'telegram_voice':
+        receipt = {}
+        speak_turn(SemanticMemory(HOST_MEMORY), args, report=receipt.update)
+        return receipt
+    session, xsrf = login()
+    return direct_turn(session, xsrf, args)
 
 def remote_code(payload: dict) -> str:
+    if payload.get('mode') != 'read':
+        raise ValueError('Jupyter relay is read-context only')
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode()).decode()
     return '''import base64,json,subprocess,sys
 p=json.loads(base64.b64decode(%r))
 a=[sys.executable,%r,'--memory-file',%r]
 if p.get('person_id'):a+=['--person-id',p['person_id']]
-if p['mode']=='read':a+=['--read-context']
-else:
- a+=['--speak','--heard-text',p['heard'],'--reply',p['reply'],
-     '--speaker-gain',str(p['gain']),'--tts-audio-file',p['audio_file']]
- if p.get('updates') is not None:a+=['--memory-updates-json',json.dumps(p['updates'])]
+a+=['--read-context']
 r=subprocess.run(a,capture_output=True,text=True,timeout=48)
 if r.returncode:raise RuntimeError('Pi social CLI rejected turn: '+r.stderr[-240:])
 result=json.loads(r.stdout.strip())
-if p['mode']=='speak':
- from pathlib import Path
- bank=json.loads(Path(%r).read_text())
- last=bank['conversations'][-1]
- if result.get('state')!='replied' or not result.get('memory_written') or last['heard_text']!=p['heard'] or last['spoken_reply']!=p['reply']:
-  raise RuntimeError('Pi memory readback failed')
- result={'state':'replied','memory_written':True,'verified_conversation_count':len(bank['conversations'])}
 print(json.dumps(result,ensure_ascii=False))
-''' % (encoded, PI_SCRIPT, PI_MEMORY, PI_MEMORY)
+''' % (encoded, PI_SCRIPT, PI_MEMORY)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -215,8 +160,24 @@ def main():
                    help='Reply language code or locale (en, de, es, fr, zh, pt-BR...); no automatic translation')
     p.add_argument('--tts-voice', help='Optional Edge Neural voice in the selected language')
     p.add_argument('--bridge-url', help='Direct bridge audio over HTTP; Jupyter syncs semantic memory only')
+    add_turn_options(p)
     args = p.parse_args()
-    print(json.dumps(relay(args), ensure_ascii=False))
+    if args.speak:
+        try:
+            validate_speech_route(args)
+            if not math.isfinite(args.speaker_gain):
+                raise ValueError('speaker gain must be finite')
+            args.speaker_gain = max(1.0, min(8.0, args.speaker_gain))
+            args.tts_voice = voice_for_language(args.language, args.tts_voice)
+        except ValueError as exc:
+            p.error(str(exc))
+    elif any((args.sink, args.turn_id, args.bridge_url, args.telegram_audio_out,
+              *(getattr(args, key) is not None for key in UPSTREAM_STAMPS))):
+        p.error('voice routing and timing fields require --speak')
+    receipt = relay(args)
+    print(json.dumps(receipt, ensure_ascii=False))
+    if args.speak and receipt['state'] not in ('replied', 'telegram_voice_prepared', 'duplicate_turn'):
+        raise SystemExit('audio delivery was not confirmed; semantic turn not committed')
 
 if __name__=='__main__':
     main()

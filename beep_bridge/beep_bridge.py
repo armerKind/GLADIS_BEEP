@@ -244,17 +244,24 @@ _mission_sequence = 0
 _idle_gesture_preflight = None  # Short-lived bridge-issued one-use idle authority.
 
 
-def mission_readback_with_preflight():
+def _stationary_audio_posture(status):
+    return (status.get("moving") is False and status.get("posture_uncertain") is False
+            and (status.get("posture") == "standing" or
+                 (status.get("posture") == "sitting" and status.get("posture_action_acknowledged") is True)))
+
+
+def mission_readback_with_preflight(*, for_audio=False):
     """Issue an idle token under the same locks that admit a gesture/mission."""
     global _idle_gesture_preflight
     with mission_lock, motion_owner_lock:
         mission = mission_snapshot()
         status = snapshot()
         preflight = None
-        if (_stop_in_progress == 0 and mission is None and _active_mission is None
+        if (_stop_in_progress == 0 and _active_mission is None
+                and (mission is None or (for_audio and mission.get("release_id") and mission.get("stop_confirmed") is True))
                 and _active_motion_lease is None
-                and status.get("moving") is False and status.get("posture") == "standing"
-                and status.get("posture_uncertain") is False
+                and _stationary_audio_posture(status)
+                and (for_audio or status.get("posture") == "standing")
                 and status.get("fall_suspected") is False):
             fence = _idle_gesture_preflight
             if (fence is None or fence[1] != _mission_sequence
@@ -263,7 +270,17 @@ def mission_readback_with_preflight():
                 fence = (token, _mission_sequence, time.monotonic() + 3.0)
                 _idle_gesture_preflight = fence
             preflight = {"boot_id": BOOT_ID, "token": fence[0]}
-        return {"mission": mission, "status": status, "stationary_preflight": preflight}
+        return {"mission": mission, "status": status, "stationary_preflight": preflight,
+                "audio_stationary_admission": True}
+
+
+def _idle_preflight_matches(expected):
+    """Check the existing idle token with motion_owner_lock held."""
+    fence = _idle_gesture_preflight
+    return (isinstance(expected, dict) and set(expected) == {"boot_id", "token"}
+            and expected["boot_id"] == BOOT_ID and isinstance(expected["token"], str)
+            and fence is not None and expected["token"] == fence[0]
+            and fence[1] == _mission_sequence and time.monotonic() < fence[2])
 
 
 def remember(event, **data):
@@ -477,14 +494,7 @@ def run_owned_gesture(source, callback, max_duration, *, posture_sensitive=False
                     or state["posture_uncertain"]):
                 raise MotionBusy("gesture requires stationary, standing, unowned robot with no active mission")
         if expected_preflight is not None:
-            fence = _idle_gesture_preflight
-            if (expected_release is not None or not isinstance(expected_preflight, dict)
-                    or set(expected_preflight) != {"boot_id", "token"}
-                    or expected_preflight.get("boot_id") != BOOT_ID
-                    or not isinstance(expected_preflight.get("token"), str)
-                    or fence is None or expected_preflight["token"] != fence[0]
-                    or fence[1] != _mission_sequence or time.monotonic() >= fence[2]
-                    or _latest_mission is not None):
+            if expected_release is not None or not _idle_preflight_matches(expected_preflight) or _latest_mission is not None:
                 raise MotionBusy("stationary gesture preflight expired or owner changed")
             _idle_gesture_preflight = None  # One-shot even if the SDK call fails.
         if expected_release is not None:
@@ -4156,7 +4166,7 @@ MAX_AUDIO_BYTES = 2_000_000
 DEFAULT_AUDIO_GAIN = 3.0
 
 
-def play_bridge_audio(audio: bytes, gain: float) -> None:
+def play_bridge_audio(audio: bytes, gain: float) -> float:
     """No motor/SDK access. Fail unless both converter and ALSA confirm completion."""
     listing = subprocess.run(['aplay', '-l'], capture_output=True, text=True,
                              check=True, timeout=5).stdout
@@ -4173,8 +4183,32 @@ def play_bridge_audio(audio: bytes, gain: float) -> None:
                          input=audio, capture_output=True, check=True, timeout=15).stdout
     if not 44 <= len(wav) <= 2_000_000:
         raise RuntimeError('converted audio missing or too large')
+    play_start = time.time()  # Software launch timestamp, not acoustic onset.
     subprocess.run(['aplay', '-q', '-D', f'plughw:{card},0'], input=wav,
                    capture_output=True, check=True, timeout=36)
+    return play_start
+
+
+def admit_stationary_audio(expected):
+    """Consume an idle token, not a lease; never hold a motor lock across audio I/O."""
+    global _idle_gesture_preflight
+    with mission_lock, motion_owner_lock:
+        if (_stop_in_progress != 0 or _active_motion_lease is not None
+                or _active_mission is not None or not _idle_preflight_matches(expected)):
+            return None
+        with state_lock:
+            if not _stationary_audio_posture(state):
+                return None
+            stamp = (BOOT_ID, _motion_lease_sequence, _last_stop_seq)
+        _idle_gesture_preflight = None
+        return stamp
+
+
+def audio_authority_unchanged(stamp):
+    with motion_owner_lock, state_lock:
+        return (_stop_in_progress == 0 and _active_motion_lease is None
+                and _stationary_audio_posture(state)
+                and stamp == (BOOT_ID, _motion_lease_sequence, _last_stop_seq))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4214,8 +4248,25 @@ class Handler(BaseHTTPRequestHandler):
             if len(audio) != int(length):
                 self.send_json({"ok": False, "error": "incomplete audio body"}, 400)
                 return
-            play_bridge_audio(audio, gain)
-            self.send_json({"ok": True, "elapsed_s": round(time.monotonic() - started, 3)})
+            boot_id, token, turn_id = (self.headers.get_all(k, []) for k in
+                                     ('X-BEEP-Boot-ID', 'X-BEEP-Idle-Token', 'X-BEEP-Audio-Turn-ID'))
+            if len(boot_id) != 1 or len(token) != 1:
+                self.send_json({"ok": False, "error": "stationary preflight required"}, 409)
+                return
+            if len(turn_id) != 1 or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', turn_id[0]):
+                self.send_json({"ok": False, "error": "one valid audio turn ID required"}, 400)
+                return
+            stamp = admit_stationary_audio({"boot_id": boot_id[0], "token": token[0]})
+            if stamp is None:
+                self.send_json({"ok": False, "error": "stationary preflight expired or owner changed"}, 409)
+                return
+            play_start = play_bridge_audio(audio, gain)
+            self.send_json({"ok": True, "audio_confirmed": audio_authority_unchanged(stamp),
+                            "boot_id": stamp[0], "turn_id": turn_id[0],
+                            "bridge_play_start": play_start, "bridge_play_start_quality": "software_only",
+                            "elapsed_s": round(time.monotonic() - started, 3)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Lost receipt; never attempt playback (or a second response) again.
         except (subprocess.TimeoutExpired, socket.timeout):
             self.send_json({"ok": False, "error": "audio playback timed out"}, 504)
         except (subprocess.CalledProcessError, OSError, RuntimeError):
@@ -4258,10 +4309,10 @@ class Handler(BaseHTTPRequestHandler):
             elif p.path == "/last_run":
                 self.send_json({"last_run": last_run})
             elif p.path == "/mission":
-                self.send_json(mission_readback_with_preflight())
+                self.send_json(mission_readback_with_preflight(for_audio=qs.get("preflight") == ["audio"]))
             elif p.path == "/config":
                 self.send_json({"version": state["version"], "semantic_execution_enabled": False,
-                                "audio_playback": {"endpoint": "POST /audio/play"},
+                                "audio_playback": {"endpoint": "POST /audio/play", "stationary_preflight_required": True},
                                 "clearance_profile": CLEARANCE_PROFILE,
                                 "motor_backend": MOTOR_BACKEND, "sdk_step_default": SDK_STEP_DEFAULT, "sdk_gait": SDK_GAIT, "sdk_pace": SDK_PACE,
                                 "sdk_body_height": SDK_BODY_HEIGHT, "sdk_shoulder_yaw": SDK_SHOULDER_YAW, "sdk_imu": SDK_IMU,

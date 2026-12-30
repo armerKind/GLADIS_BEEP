@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from math import isfinite
+import os
+from pathlib import Path
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -11,6 +15,61 @@ if TYPE_CHECKING:
 
 from .capture import AudioContractError, AudioFrame, _identity, _pcm
 from .echo import BargeDecision
+
+
+VOICE_SINKS = ('robot_speaker', 'telegram_voice')
+
+
+def validate_turn_id(turn_id: str) -> str:
+    if not isinstance(turn_id, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', turn_id):
+        raise AudioContractError('stable message/turn ID required')
+    return turn_id
+
+
+def claim_voice_turn(directory: Path, turn_id: str) -> bool:
+    """One attempt per ID across processes/sinks, including crashes or ambiguous receipts."""
+    key = sha256(validate_turn_id(turn_id).encode('ascii')).hexdigest()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(directory / key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
+@dataclass(frozen=True)
+class PlaybackReceipt:
+    delivery: str  # confirmed | rejected | unconfirmed | ambiguous
+    http_status: int | None = None
+    bridge_play_start: float | None = None
+
+    @property
+    def audio_confirmed(self) -> bool:
+        return self.delivery == 'confirmed'
+
+
+@dataclass
+class VoiceTiming:
+    """Unix seconds, measured at their source. Missing upstream marks stay null."""
+    telegram_receipt: float | None = None
+    asr_start: float | None = None
+    asr_done: float | None = None
+    gladis_text_ready: float | None = None
+    tts_first_byte: float | None = None
+    bridge_play_start: float | None = None
+
+    def __post_init__(self):
+        stamps = [v for v in (self.telegram_receipt, self.asr_start, self.asr_done, self.gladis_text_ready)
+                  if v is not None]
+        if (any(type(v) not in (int, float) or not isfinite(v) or v <= 0 for v in stamps)
+                or stamps != sorted(stamps)):
+            raise AudioContractError('invalid upstream voice timestamps')
 
 
 @dataclass(frozen=True)

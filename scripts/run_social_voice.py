@@ -11,6 +11,7 @@ import argparse
 import asyncio
 from dataclasses import asdict
 from io import BytesIO
+from http.client import HTTPException
 import json
 import math
 import os
@@ -23,18 +24,20 @@ import sys
 import time
 from typing import Sequence
 import wave
-from urllib.request import urlopen
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, ProxyHandler
+from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from beep_agent.memory import SemanticMemory
 from beep_audio.capture import AudioFrame
 from beep_audio.echo import BargeInGate, FrameAlignedEcho
-from beep_audio.social import SocialHandoff
+from beep_audio.social import (PlaybackReceipt, SocialHandoff, VOICE_SINKS, VoiceTiming,
+                               claim_voice_turn, validate_turn_id)
 from beep_audio.vad import HysteresisVad
-from beep_audio.voice_loop import VoiceLoop
+from beep_audio.voice_loop import VoiceLoop, VoiceOutcome
 
 
 TTS_VOICES = {
@@ -53,8 +56,9 @@ def voice_for_language(language: str, voice: str | None = None) -> str:
     """Select a verified default or discover a new matching Edge voice."""
     if not isinstance(language, str) or not re.fullmatch(r'[a-z]{2,3}(?:-[A-Z]{2})?', language):
         raise ValueError('language must be a two/three-letter code or locale such as zh-CN')
-    if voice is None and language in TTS_VOICES:
-        selected = TTS_VOICES[language]
+    default = TTS_VOICES.get(language.split('-', 1)[0])
+    if voice is None and default and default.startswith(language + '-'):
+        selected = default
     elif voice is not None:
         selected = voice
     else:
@@ -92,6 +96,7 @@ def parse_args(argv=None):
     p.add_argument('--tts-voice',
                    help='Optional matching Edge Neural voice; default selected by --language')
     p.add_argument('--bridge-url', help='Direct HTTP speaker bridge origin; host uses its local memory file')
+    add_turn_options(p)
     p.add_argument('--consent', action='store_true', help='Explicit consent for mic capture and cloud ASR/reply/TTS')
     p.add_argument('--person-id', help='Operator-verified speaker ID; do not infer identity from voice')
     p.add_argument('--greet-trigger', choices=('session_start', 'person_noticed'),
@@ -112,8 +117,14 @@ def parse_args(argv=None):
         p.error('choose only one mode')
     if args.speak and (not args.heard_text or not args.reply):
         p.error('--speak requires --heard-text and --reply')
+    if args.speak:
+        try:
+            validate_speech_route(args)
+        except ValueError as exc:
+            p.error(str(exc))
     if not args.speak and any((args.heard_text, args.reply, args.memory_updates_json,
-                               args.tts_audio_file, args.bridge_url)):
+                               args.tts_audio_file, args.bridge_url, args.sink, args.turn_id,
+                               args.telegram_audio_out, *(getattr(args, key) is not None for key in UPSTREAM_STAMPS))):
         p.error('turn fields require --speak')
     if not args.calibrate_mic and args.memory_file is None:
         p.error('--memory-file is required except for --calibrate-mic')
@@ -142,6 +153,65 @@ def bridge_origin(value: str) -> str:
         raise ValueError('bridge URL must be a plain HTTP origin')
     return value.rstrip('/')
 
+
+UPSTREAM_STAMPS = ('telegram_receipt', 'asr_start', 'asr_done', 'gladis_text_ready')
+
+
+def add_turn_options(parser):
+    parser.add_argument('--sink', choices=VOICE_SINKS, help='Explicit delivery sink; no automatic fallback')
+    parser.add_argument('--turn-id', help='Stable incoming ID, namespaced by Telegram chat/account')
+    parser.add_argument('--telegram-audio-out', type=Path, help='New private MP3 for caller-managed Telegram delivery')
+    for key in UPSTREAM_STAMPS:
+        parser.add_argument('--' + key.replace('_', '-'), type=float, help='Source timestamp in Unix seconds')
+
+
+def validate_speech_route(args):
+    validate_turn_id(args.turn_id)
+    if not (isinstance(args.heard_text, str) and args.heard_text.strip() and len(args.heard_text) <= 500
+            and isinstance(args.reply, str) and args.reply.strip() and len(args.reply) <= 240):
+        raise ValueError('bounded transcript and reply required')
+    if args.sink == 'robot_speaker':
+        if not args.bridge_url or args.telegram_audio_out is not None:
+            raise ValueError('robot_speaker requires --bridge-url and forbids --telegram-audio-out')
+        bridge_origin(args.bridge_url)
+    elif args.sink == 'telegram_voice':
+        if args.telegram_audio_out is None or args.bridge_url or args.memory_updates_json:
+            raise ValueError('telegram_voice requires --telegram-audio-out, with no bridge or spoken memory updates')
+        if getattr(args, 'tts_audio_file', None) is not None:
+            raise ValueError('telegram_voice prepares a fresh MP3; no --tts-audio-file override')
+    else:
+        raise ValueError('explicit --sink robot_speaker or telegram_voice required')
+    return VoiceTiming(**{key: getattr(args, key, None) for key in UPSTREAM_STAMPS})
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _bridge_open(request, *, timeout):
+    return build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout)
+
+
+def stationary_audio_preflight(bridge_url: str):
+    """Never upload to an older bridge which doesn't enforce the idle token."""
+    try:
+        with _bridge_open(bridge_origin(bridge_url) + '/mission?preflight=audio', timeout=3) as response:
+            raw = response.read(131_073)
+        if len(raw) > 131_072:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get('audio_stationary_admission') is not True:
+            return None
+        token = data.get('stationary_preflight')
+        if (isinstance(token, dict) and set(token) == {'boot_id', 'token'}
+                and all(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', value)
+                        for value in token.values())):
+            return token
+    except (OSError, HTTPException, ValueError, RecursionError):
+        pass
+    return None
+
 def stationary_authority(bridge_url: str = 'http://127.0.0.1:8766') -> tuple[str | None, str | None, bool]:
     """No bridge, uncertain state, active mission or posture => no speaking."""
     try:
@@ -161,24 +231,60 @@ def stationary_authority(bridge_url: str = 'http://127.0.0.1:8766') -> tuple[str
     except (OSError, ValueError, KeyError, TypeError):
         return (None, None, False)
 
-def bridge_playback(audio: bytes, gain: float, bridge_url: str) -> bool:
+def bridge_playback_receipt(audio: bytes, gain: float, bridge_url: str, *, preflight: dict,
+                            turn_id: str) -> PlaybackReceipt:
     if not isinstance(audio, bytes) or not 0 < len(audio) <= 2_000_000:
         raise ValueError('bounded audio bytes required')
     content_type = 'audio/wav' if audio.startswith(b'RIFF') and audio[8:12] == b'WAVE' else 'audio/mpeg'
     req = Request(bridge_origin(bridge_url) + f'/audio/play?gain={gain:.3f}',
-                  data=audio, headers={'Content-Type': content_type}, method='POST')
-    with build_opener(ProxyHandler({})).open(req, timeout=58) as response:
-        result = json.load(response)
-        return response.status == 200 and result.get('ok') is True
+                  data=audio, headers={'Content-Type': content_type, 'X-BEEP-Boot-ID': preflight['boot_id'],
+                                       'X-BEEP-Idle-Token': preflight['token'],
+                                       'X-BEEP-Audio-Turn-ID': validate_turn_id(turn_id)}, method='POST')
+    status = None
+    try:
+        with _bridge_open(req, timeout=58) as response:
+            status = response.status
+            raw = response.read(4097)
+            length = response.getheader('Content-Length')
+        if len(raw) > 4096 or length != str(len(raw)):
+            return PlaybackReceipt('ambiguous', status)
+        result = json.loads(raw)
+    except HTTPError as exc:
+        exc.close()
+        return PlaybackReceipt('rejected' if exc.code in (400, 409, 413, 415) else 'ambiguous', exc.code)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return PlaybackReceipt('ambiguous', status)
+    if (status != 200 or not isinstance(result, dict) or result.get('ok') is not True
+            or result.get('turn_id') != turn_id or result.get('boot_id') != preflight['boot_id']
+            or result.get('bridge_play_start_quality') != 'software_only'):
+        return PlaybackReceipt('ambiguous', status)
+    started = result.get('bridge_play_start')
+    # Bound before float conversion so even a malformed huge JSON integer
+    # remains a classified ambiguous receipt rather than an exception.
+    if not isinstance(started, (int, float)) or isinstance(started, bool) or not 0 < started < 1e12:
+        return PlaybackReceipt('ambiguous', status)
+    if type(result.get('audio_confirmed')) is not bool:
+        return PlaybackReceipt('ambiguous', status)
+    return PlaybackReceipt('confirmed' if result['audio_confirmed'] else 'unconfirmed', status, started)
 
-def edge_sonia(text: str, voice: str) -> bytes:
+
+def bridge_playback(audio: bytes, gain: float, bridge_url: str) -> bool:
+    """Compatibility for non-Telegram callers; no sink fallback or retry."""
+    preflight = stationary_audio_preflight(bridge_url)
+    return preflight is not None and bridge_playback_receipt(
+        audio, gain, bridge_url, preflight=preflight, turn_id=uuid4().hex).audio_confirmed
+
+def edge_sonia(text: str, voice: str, *, on_first_byte=None) -> bytes:
     """Keyless Edge TTS; bounded in-memory MP3, no retained speech file."""
     import edge_tts
     async def collect():
         audio = bytearray()
         async for chunk in edge_tts.Communicate(text, voice=voice).stream():
-            if chunk['type'] == 'audio':
-                audio.extend(chunk.get('data', b''))
+            data = chunk.get('data')
+            if chunk['type'] == 'audio' and data:
+                if not audio and on_first_byte is not None:
+                    on_first_byte()
+                audio.extend(data)
                 if len(audio) > 2_000_000:
                     raise ValueError('TTS audio exceeds 2 MB')
         return bytes(audio)
@@ -207,40 +313,84 @@ def relay_loop(bank: SemanticMemory, *, synthesize, play, authority,
         tts=synthesize, play=play, clock=time.monotonic, authority=authority,
         person_id=person_id)
 
-def speak_turn(bank: SemanticMemory, args, *, synthesize=None, play=None,
-               authority=stationary_authority):
-    updates = (json.loads(args.memory_updates_json) if args.memory_updates_json else None)
-    if synthesize is None:
-        synthesize = ((lambda _: supplied_audio(args.tts_audio_file)) if args.tts_audio_file
-                      else lambda text: edge_sonia(text, voice_for_language(
-                          getattr(args, 'language', 'en'), getattr(args, 'tts_voice', None))))
-    if play is None:
-        play = (lambda audio: bridge_playback(audio, args.speaker_gain, args.bridge_url)
-                if args.bridge_url else analog_playback(audio, args.speaker_gain))
-    if args.bridge_url and authority is stationary_authority:
-        authority = lambda: stationary_authority(args.bridge_url)
+def speak_turn(bank: SemanticMemory, args, *, synthesize=None, play=None, authority=None, report=None):
+    timing = validate_speech_route(args)
+    updates = json.loads(args.memory_updates_json) if args.memory_updates_json else None
     metrics = {}
+
+    def mark_first_byte():
+        if timing.tts_first_byte is None:
+            timing.tts_first_byte = time.time()
+
     def timed_tts(text):
         started = time.perf_counter()
-        result = synthesize(text)
+        if synthesize is not None:
+            audio = synthesize(text)
+        elif getattr(args, 'tts_audio_file', None) is not None:
+            audio = supplied_audio(args.tts_audio_file)  # Not a measured TTS first byte.
+        else:
+            audio = edge_sonia(text, voice_for_language(args.language, args.tts_voice), on_first_byte=mark_first_byte)
         metrics['tts_s'] = round(time.perf_counter() - started, 3)
-        return result
-    def timed_play(audio):
-        started = time.perf_counter()
-        result = play(audio)
-        metrics['http_playback_s' if args.bridge_url else 'local_playback_s'] = round(time.perf_counter() - started, 3)
-        metrics['_play_end'] = time.perf_counter()
-        return result
-    loop = relay_loop(bank, synthesize=timed_tts, play=timed_play,
-                      authority=authority, person_id=args.person_id)
-    result = loop.deliver_text_turn(args.heard_text, args.reply, updates)
+        return audio
+
+    claims = bank.path.with_name(bank.path.name + '.turns')
+    if not claim_voice_turn(claims, args.turn_id):
+        result = VoiceOutcome('duplicate_turn')
+    elif args.sink == 'telegram_voice':
+        if play is not None or authority is not None:
+            raise ValueError('robot playback hooks cannot be used with telegram_voice')
+        audio = timed_tts(args.reply)
+        if not isinstance(audio, bytes) or not 0 < len(audio) <= 2_000_000:
+            raise ValueError('invalid bounded TTS audio')
+        fd = os.open(args.telegram_audio_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(audio)
+        metrics['audio_file'] = str(args.telegram_audio_out)
+        result = VoiceOutcome('telegram_voice_prepared')
+    else:
+        if play is None:
+            preflight = stationary_audio_preflight(args.bridge_url)
+
+            def bridge_play(audio):
+                # Never refresh the token after TTS, even if the bridge is idle again.
+                assert preflight is not None
+                return bridge_playback_receipt(audio, args.speaker_gain, args.bridge_url,
+                                               preflight=preflight, turn_id=args.turn_id)
+
+            play = bridge_play
+            authority = lambda: (None, None, preflight is not None)
+        if authority is None:
+            raise ValueError('injected robot playback requires an authority check')
+
+        def timed_play(audio):
+            started = time.perf_counter()
+            assert play is not None
+            try:
+                return play(audio)
+            finally:
+                metrics['http_playback_s'] = round(time.perf_counter() - started, 3)
+                metrics['_play_end'] = time.perf_counter()
+
+        loop = relay_loop(bank, synthesize=timed_tts, play=timed_play,
+                          authority=authority, person_id=args.person_id)
+        result = loop.deliver_text_turn(args.heard_text, args.reply, updates, sink=args.sink, turn_id=args.turn_id)
     if result.memory_written and '_play_end' in metrics:
         metrics['memory_commit_s'] = round(time.perf_counter() - metrics.pop('_play_end'), 3)
     metrics.pop('_play_end', None)
-    print(json.dumps({'state': result.state, 'memory_written': result.memory_written,
-                      'motor_authority': result.motor_authority, **metrics}), flush=True)
-    if result.state != 'replied' or not result.memory_written:
-        raise SystemExit('speaker delivery was not confirmed; semantic turn not committed')
+    receipt = result.playback
+    timing.bridge_play_start = receipt.bridge_play_start if receipt else None
+    payload = {'state': result.state, 'delivery': receipt.delivery if receipt else 'not_confirmed',
+               'audio_confirmed': bool(receipt and receipt.audio_confirmed),
+               'http_status': receipt.http_status if receipt else None,
+               'sink': args.sink, 'turn_id': args.turn_id, 'language': args.language,
+               'memory_written': result.memory_written, 'motor_authority': result.motor_authority,
+               'timing': {**asdict(timing), 'clock': 'unix_seconds',
+                          'bridge_play_start_quality': 'software_only' if timing.bridge_play_start else None},
+               **metrics}
+    if report is None:
+        print(json.dumps(payload), flush=True)
+    else:
+        report(payload)
     return result
 
 
@@ -538,7 +688,9 @@ def main():
                           authority=lambda: (None, None, False), person_id=args.person_id)
         print(json.dumps(asdict(loop.read_context()), ensure_ascii=False))
     elif args.speak:
-        speak_turn(bank, args)
+        result = speak_turn(bank, args)
+        if result.state not in ('replied', 'telegram_voice_prepared', 'duplicate_turn'):
+            raise SystemExit('audio delivery was not confirmed; semantic turn not committed')
     elif args.offline_demo:
         offline_demo(bank)
     else:

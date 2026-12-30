@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -17,18 +18,25 @@ from scripts import run_social_voice as social
 
 class DirectAudioTests(unittest.TestCase):
     def setUp(self):
+        for field, value in (('_active_motion_lease', None), ('_active_mission', None), ('_latest_mission', None),
+                             ('_idle_gesture_preflight', None), ('_stop_in_progress', 0)):
+            self.enterContext(patch.object(bridge, field, value))
+        self.enterContext(patch.dict(bridge.state, moving=False, posture='standing', posture_uncertain=False))
         self.server = bridge.ThreadingHTTPServer(('127.0.0.1', 0), bridge.Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
         self.addCleanup(self.thread.join, 4)
+        self.addCleanup(self.server.shutdown)
         self.origin = f'http://127.0.0.1:{self.server.server_port}'
 
     def request(self, body=b'mp3', mime='audio/mpeg', path='/audio/play', headers=None):
+        token = social.stationary_audio_preflight(self.origin)
+        assert token is not None
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=4)
         conn.request('POST', path, body=body,
-                     headers={'Content-Type': mime, **(headers or {})})
+                     headers={'Content-Type': mime, 'X-BEEP-Boot-ID': token['boot_id'], 'X-BEEP-Idle-Token': token['token'],
+                              'X-BEEP-Audio-Turn-ID': 'http-test', **(headers or {})})
         response = conn.getresponse()
         status, data = response.status, json.loads(response.read())
         conn.close()
@@ -47,7 +55,7 @@ class DirectAudioTests(unittest.TestCase):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=4)
         conn.request('GET', '/config')
         cfg = json.loads(conn.getresponse().read());conn.close()
-        self.assertEqual(cfg['audio_playback'], {'endpoint': 'POST /audio/play'})
+        self.assertEqual(cfg['audio_playback'], {'endpoint': 'POST /audio/play', 'stationary_preflight_required': True})
 
     def test_oversize_invalid_media_gain_and_failed_playback(self):
         with patch.object(bridge, 'play_bridge_audio') as player:
@@ -93,21 +101,21 @@ class DirectAudioTests(unittest.TestCase):
     def test_social_bridge_playback_receipt_and_failure(self):
         payload = b'RIFFabcdWAVE' + bytes(100)
 
-        with patch.object(bridge, 'play_bridge_audio'):
+        with patch.object(bridge, 'play_bridge_audio', return_value=time.time()):
             self.assertTrue(social.bridge_playback(payload, 3.0, self.origin))
         with patch.object(bridge, 'play_bridge_audio', side_effect=RuntimeError('fail')):
-            with self.assertRaises(Exception):
-                social.bridge_playback(b'mp3', 3.0, self.origin)
+            self.assertFalse(social.bridge_playback(b'mp3', 3.0, self.origin))
 
     def test_speak_cli_direct_bridge_commits_only_after_http_receipt(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'memory_bank.json'
             args = social.parse_args(['--speak', '--memory-file', str(path),
                 '--bridge-url', self.origin, '--heard-text', 'Hello BEEP',
-                '--reply', 'Hello from the host'])
+                '--reply', 'Hello from the host', '--sink', 'robot_speaker', '--turn-id', 'tg:chat:1'])
             def played(audio, gain):
                 self.assertFalse(path.exists())
                 self.assertEqual((audio, gain), (b'mp3', 3.0))
+                return time.time()
             with (patch.object(bridge, 'play_bridge_audio', side_effect=played),
                   patch.object(social, 'edge_sonia', return_value=b'mp3'),
                   redirect_stdout(io.StringIO()) as output):

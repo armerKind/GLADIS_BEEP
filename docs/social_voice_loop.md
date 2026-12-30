@@ -23,94 +23,55 @@ For live playback, the `Headphones` mixer is explicitly unmuted and set to 100% 
 
 For later consented stationary commissioning, provide `--memory-file`, `--consent` and measured VAD flags to `scripts/run_social_voice.py`, optionally `--person-id` for an operator-verified single speaker, `--greet-trigger person_noticed` and `--visual-context 'a short description'`. The CLI does **not** detect a person or capture a camera frame; these options only pass a caller's unverified string into the prompt. The live adapters must first be checked on the actual Pi/audio path and no motion should be initiated by this script. If voice identity is uncertain, omit `--person-id`: a spoken name is saved as a **claimed** introduction, not merged with a previously known person. Voice text is sent to cloud APIs only with opt-in. The bank is plaintext; protect and retain it accordingly.
 
-# Telegram-to-BEEP stationary social relay (no USB mic)
+# Telegram voice handoff (no USB mic)
 
-**Multilingual voice switch (host-side):** Pass `--language en` for the
-existing `en-GB-SoniaNeural`, or `--language de` for the verified available
-`de-DE-TanjaNeural` to either `scripts.social_relay --speak` (legacy and
-`--bridge-url` routes) or `scripts.run_social_voice --speak`. English remains
-the default. Also bundled: Spanish `es-ES-ElviraNeural`, French
-`fr-FR-DeniseNeural`, Mandarin Chinese (simplified) `zh-CN-XiaoxiaoNeural`,
-Italian `it-IT-IsabellaNeural`, and Japanese `ja-JP-NanamiNeural`. Other
-two- or three-letter language codes or locales such as `pt-BR` query Edge's live voice
-catalog and select an available Neural voice for that locale (prefer female); if none
-exists or the catalog fails, the request fails rather than speaking with the
-wrong language. Edge voices are **cloud voices**: they are not installed on
-BEEP or usable offline; on-demand discovery selects a voice, not a local
-voice download. The host requires internet for synthesis.
+The gateway owns Telegram intake, ASR and reply composition. Pass the original
+transcript and GLADIS's reply in the same language; the relay does not translate
+or guess the language. English defaults to `en-GB-SoniaNeural`; `--language de`
+(or `de-DE`) selects `de-DE-TanjaNeural`. An explicit voice must match the input
+language/locale. TTS uses Edge's cloud service, not a local voice model.
 
-This is a TTS voice/language selector, **not a translation or standalone
-language-detection service**. GLADIS recognizes the language of a Telegram
-transcript in the existing conversation, writes its reply in that language,
-and passes the matching code with the turn. Short/ambiguous transcripts should
-use the established conversation language or ask, not guess; if nothing is
-indicated, English remains the default. The Pi does not autonomously detect
-the language from its unplugged USB mic. An
-explicit `--tts-voice` must match the selected language; the audio-file
-override is already synthesized and bypasses voice selection. Sample usage:
+Every `--speak` invocation requires a stable incoming turn ID, namespaced by
+Telegram account/chat (for example `tg:account:chat:message`), and an explicit sink:
 
-```bash
-python -m scripts.social_relay --speak --bridge-url http://100.100.141.33:8766 \
-  --language de --heard-text 'Hallo BEEP!' \
-  --reply 'Hallo! Schön, dass ihr da seid. Was habt ihr heute entdeckt?'
+- `robot_speaker` requires `--bridge-url`. The host takes one stationary
+  preflight before TTS and submits it unchanged to `/audio/play`. The existing
+  token expires in 3 seconds: slow TTS can cause a 409, deliberately without
+  refreshing the token. `scripts.social_relay` reads Pi memory before qualifying
+  a turn and syncs only a confirmed exchange. `scripts.run_social_voice` uses
+  just its local `--memory-file`. There is no Jupyter/ALSA or Telegram fallback.
+- `telegram_voice` requires `--telegram-audio-out` (a new private MP3 file) and
+  forbids a bridge URL and spoken memory updates. It prepares the file for the
+  caller's Telegram sender; it does not contact Telegram or claim delivery.
 
-# Mandarin Chinese, when the input was actually Chinese:
-python -m scripts.social_relay --speak --bridge-url http://100.100.141.33:8766 \
-  --language zh --heard-text '你好，BEEP！' --reply '你好！今天有什么新发现？'
+```sh
+python -m scripts.social_relay --speak --sink robot_speaker \
+  --bridge-url http://BEEP-TAILNET-HOST:8766 --turn-id 'tg:account:chat:message' \
+  --language de --heard-text 'Hallo!' --reply 'Hallo. Ich bin GLADIS.'
 ```
 
-The switch was tested on the host; it does not authorize an unsupervised
-physical gesture, microphone capture, or live speaker playback.
+Keep the same local bank (and its adjacent `.turns` directory) across attempts
+and sinks. An exclusive, metadata-only claim per ID is made before synthesis;
+a duplicate is a no-op even after a timeout or process restart. Do not invent a
+new ID to replay the same incoming note. A lost, timed-out or unbound playback
+receipt reports `audio_confirmed: false`, `delivery: ambiguous`, leaves both
+semantic banks unchanged, and triggers no retry. A 409 is a definitive refusal
+for that request. A confirmed software receipt does not prove a person heard it.
+The bridge-side change is an admission check, not an audio reservation; see
+[Bridge API](bridge_api.md#stationary-direct-audio).
 
-**Direct-audio variant (bridge `0.22.13`):** On a host with its Tailscale peer
-connected, run `python -m scripts.social_relay --speak --bridge-url http://100.100.141.33:8766 --heard-text '...' --reply '...'`. The host
-synthesizes the selected English/German voice and posts the in-memory MP3 directly to `POST /audio/play`.
-The bridge discovers `Headphones`, applies the 300 Hz high-pass/gain/limiter,
-and confirms `aplay`. The host then commits its bounded semantic memory copy
-and synchronizes the confirmed JSON snapshot to BEEP through Jupyter (no audio
-file transfer); both the HTTP playback receipt and exact Pi memory readback
-are required before claiming a complete turn. The host keeps a private
-`~/.hermes/profiles/sol/beep_memory_bank.json` for reconciliation if Pi memory
-sync fails. No automatic replay on ambiguous HTTP or memory-sync failure.
-`scripts/run_social_voice.py --speak --bridge-url ... --memory-file <local-bank>`
-is the lower-level direct-audio CLI; its memory file is **local to the process**,
-not automatically Pi's bank. See `docs/bridge_api.md` for endpoint bounds.
+For the later **10–20 note EN/DE baseline** (provisional p90 ≤8 s), supply the
+source's Unix-second marks via `--telegram-receipt`, `--asr-start`, `--asr-done`,
+and `--gladis-text-ready`. The receipt's `timing` object keeps them separate
+from the first actual nonempty TTS audio chunk (`tts_first_byte`) and the bridge
+`aplay` launch (`bridge_play_start`, `software_only`). The handoff begins with
+already composed text, so missing upstream marks remain `null`; do not fill them
+with relay entry time. Missing bridge receipts also leave the play mark unknown.
+Use synchronized host/bridge wall clocks and report timeouts/409s separately
+from matched turns. Without an acoustic witness, do not treat the software
+latency as audible onset. This baseline has not been run as part of the offline
+implementation.
 
-While the USB microphone is unplugged, use a **real Telegram voice message**
-received by GLADIS as the transcript source. GLADIS reads the Pi's existing
-DialogueContext, composes a short reply itself (not via a second chat API),
-optionally supplies strictly transcript-grounded `name`, `room`, `facts`, and
-`topics` updates, and synthesizes **en-GB-SoniaNeural** using the host's
-keyless Edge TTS. The host transfers only this bounded audio to BEEP via
-Jupyter. The Pi runs `--speak`, discovers the current Headphones card by name,
-sets its mixer to 100%, applies `highpass=f=300,volume=3.0,alimiter=limit=0.95:level=0`,
-plays on `plughw:<Headphones-card>,0`, and commits the conversation to
-`/home/pi/beep_social/memory_bank.json` **only after a successful `aplay`**.
-It never starts mic capture, obtains motor authority, or issues motion.
-
-Deploy only stationary files: `python -m scripts.deploy_social_relay`
-(with `BEEP_HOST` set to the reachable Pi address). The host relay prefers
-Tailscale; when explicitly using the DOGZILLA_WIFI backup set
-`BEEP_HOST=192.168.8.88` and `NO_PROXY=192.168.8.88,127.0.0.1,localhost`.
-On the host, use `python -m scripts.social_relay --read-context --person-id max`
-before composing each reply. For the actual turn, use
-`python -m scripts.social_relay --speak --heard-text '...' --reply '...' \
-  --person-id max --memory-updates-json '{"facts":[],"topics":[]}'`.
-Only use a person ID if independently verified by the operator; a Telegram
-sender is not a voice biometric. The host relay uploads a uniquely named MP3,
-checks its hash by reading it back, invokes Pi `--speak --tts-audio-file ...`,
-reads back the *exact* latest conversation from the Pi memory file, and deletes
-the temporary MP3. **Do not retry automatically** after a transport timeout:
-playback might have happened even if its acknowledgement was lost. Inspect
-memory and ask the nearby human before replaying. A spoken turn requires the
-bridge's fresh `/mission` readback to show standing, stopped, unowned, and no
-active mission; if the bridge is unavailable the CLI fails closed. Starting
-any inactive bridge service is a separate supervised physical-safety action.
-
-For local Pi TTS when available, `python scripts/run_social_voice.py --speak
---heard-text '...' --reply '...' --memory-file /home/pi/beep_social/memory_bank.json`
-uses keyless Edge Sonia. The Pi currently has **no** `edge_tts`, piper, or
-espeak installed; the tested route is host Edge synthesis and Pi playback.
-`--read-context` is read-only and reports remembered observations and gaps,
-not a verified current room. Existing direct microphone/cloud live mode remains
-separate and uncommissioned. No separate OpenAI chat API key is used here.
+`--read-context` only returns the dialogue projection; it is not a verified
+current room or speaker identity. Live playback and commissioning require
+separate authorization.

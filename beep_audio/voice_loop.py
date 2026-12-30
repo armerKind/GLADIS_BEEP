@@ -6,14 +6,14 @@ This loop intentionally does not claim AEC/barge-in during speaker playback.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import Callable, Any
 
 from beep_agent.memory import SemanticMemory
 from .capture import AudioFrame, AudioContractError
 from .echo import BargeInGate
-from .social import SocialHandoff, SocialTranscript, TranscriptResult, TranscriptionRequest
+from .social import PlaybackReceipt, SocialHandoff, SocialTranscript, TranscriptResult, TranscriptionRequest, validate_turn_id
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class VoiceOutcome:
     reply: str | None = None
     memory_written: bool = False
     motor_authority: bool = False
+    playback: PlaybackReceipt | None = None
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class VoiceLoop:
                  memory: SemanticMemory, *,
                  transcribe: Callable[[TranscriptionRequest], str],
                  compose_reply: Callable[[SocialTranscript | None, DialogueContext], str | dict],
-                 synthesize: Callable[[str], bytes], play: Callable[[bytes], bool],
+                 synthesize: Callable[[str], bytes], play: Callable[[bytes], bool | PlaybackReceipt],
                  now_robot: Callable[[], float],
                  read_authority: Callable[[], tuple[str | None, str | None, bool]],
                  person_id: str | None = None,
@@ -151,12 +152,15 @@ class VoiceLoop:
         return self._context()
 
     def deliver_text_turn(self, heard_text: str, reply: str,
-                          memory_updates: dict | None = None) -> VoiceOutcome:
+                          memory_updates: dict | None = None, *, sink: str, turn_id: str) -> VoiceOutcome:
         """Consent-bound Telegram transcript -> speech -> durable exchange.
 
         No microphone/ASR/model/motor calls. A failed playback never persists
         a conversation; ungrounded suggestions fail closed before speaking.
         """
+        if sink != 'robot_speaker':
+            raise AudioContractError('spoken memory requires the explicit robot_speaker sink')
+        validate_turn_id(turn_id)
         heard = _short(heard_text, 500)
         spoken = _short(reply, 240)
         updates = _memory_updates(memory_updates, heard)
@@ -167,14 +171,14 @@ class VoiceLoop:
             return VoiceOutcome("no_consent")
         outcome, _ = self._speak(spoken, authority)
         if outcome.state != "replied":
-            return VoiceOutcome(outcome.state, heard, outcome.reply)
-        transcript = SocialTranscript('telegram-relay', heard, self.handoff.session_id,
+            return replace(outcome, transcript=heard)
+        transcript = SocialTranscript(turn_id, heard, self.handoff.session_id,
                                       self.handoff.boot_id, None, None)
         self._remember(transcript, spoken, updates)
         self._history.extend(({'role': 'user', 'content': heard[:240]},
                               {'role': 'assistant', 'content': spoken}))
         self._history = self._history[-8:]
-        return VoiceOutcome('replied', heard, spoken, True)
+        return replace(outcome, transcript=heard, memory_written=True)
 
     def _speak(self, response: str | dict, authority: tuple) -> tuple[VoiceOutcome, dict | None]:
         updates = None
@@ -192,12 +196,19 @@ class VoiceLoop:
             raise AudioContractError("invalid bounded TTS audio")
         if self.read_authority() != authority:
             return VoiceOutcome("owner_changed_before_playback"), updates
-        if self.play(audio) is not True:
-            return VoiceOutcome("playback_unconfirmed", reply=reply), updates
+        try:
+            playback_result = self.play(audio)
+        except OSError:
+            playback_result = PlaybackReceipt('ambiguous')
+        receipt = (playback_result if isinstance(playback_result, PlaybackReceipt) else
+                   PlaybackReceipt('confirmed' if playback_result is True else 'unconfirmed'))
+        if not receipt.audio_confirmed:
+            return VoiceOutcome(f"playback_{receipt.delivery}", reply=reply, playback=receipt), updates
         if self.read_authority() != authority:
-            return VoiceOutcome("owner_changed_after_playback", reply=reply), updates
+            return VoiceOutcome("owner_changed_after_playback", reply=reply,
+                                playback=replace(receipt, delivery='unconfirmed')), updates
         self._last_spoken_at = self.now_robot()
-        return VoiceOutcome("replied", reply=reply), updates
+        return VoiceOutcome("replied", reply=reply, playback=receipt), updates
 
     def initiate_turn(self, trigger: str = "session_start",
                       visual_context: str | None = None) -> VoiceOutcome:

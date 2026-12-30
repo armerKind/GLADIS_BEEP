@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from beep_agent.memory import SemanticMemory
 from beep_audio.capture import AudioContractError
@@ -21,7 +21,8 @@ class RelayTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / 'memory_bank.json'
 
     def args(self, *rest):
-        return social.parse_args(['--memory-file', str(self.path), *rest])
+        routing = ['--sink', 'robot_speaker', '--turn-id', 'tg:chat:1', '--bridge-url', 'http://fake.invalid']
+        return social.parse_args(['--memory-file', str(self.path), *(routing if '--speak' in rest else []), *rest])
 
     def test_read_context_json_is_read_only_and_keeps_room_unknown(self):
         bank = SemanticMemory(self.path)
@@ -80,20 +81,23 @@ class RelayTests(unittest.TestCase):
 
     def test_failed_playback_or_authority_never_creates_memory(self):
         args = self.args('--speak', '--heard-text', 'Hello.', '--reply', 'Hello back.')
-        for authority, play in ((lambda: (None, None, True), lambda _: False),
-                                (lambda: (None, None, False), lambda _: True)):
-            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-                social.speak_turn(SemanticMemory(self.path), args,
+        for i, (authority, play) in enumerate(((lambda: (None, None, True), lambda _: False),
+                                               (lambda: (None, None, False), lambda _: True))):
+            args.turn_id = f'tg:failed:{i}'
+            with redirect_stdout(io.StringIO()):
+                result = social.speak_turn(SemanticMemory(self.path), args,
                     synthesize=lambda _: b'audio', play=play, authority=authority)
+            self.assertFalse(result.memory_written)
             self.assertFalse(self.path.exists())
 
     def test_owner_change_after_playback_does_not_commit(self):
         args = self.args('--speak', '--heard-text', 'Hello.', '--reply', 'Hello back.')
         checks = iter([(None, None, True)] * 3 + [(None, 'new-lease', True)])
-        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            social.speak_turn(SemanticMemory(self.path), args,
+        with redirect_stdout(io.StringIO()):
+            result = social.speak_turn(SemanticMemory(self.path), args,
                 synthesize=lambda _: b'audio', play=lambda _: True,
                 authority=lambda: next(checks))
+        self.assertEqual(result.state, 'owner_changed_after_playback')
         self.assertFalse(self.path.exists())
 
     def test_unsupported_memory_fields_rejected_before_synthesis(self):
@@ -106,6 +110,7 @@ class RelayTests(unittest.TestCase):
                 authority=lambda: (None, None, True))
         self.assertFalse(self.path.exists())
         args.memory_updates_json = '{"topics":["invented submarines"]}'
+        args.turn_id = 'tg:chat:2'
         with self.assertRaises(AudioContractError):
             social.speak_turn(SemanticMemory(self.path), args,
                 synthesize=lambda _: self.fail('must not synthesize'),
@@ -129,11 +134,15 @@ class RelayTests(unittest.TestCase):
                                    ('de', 'de-DE-TanjaNeural')):
             args = self.args('--speak', '--language', language,
                              '--heard-text', 'Hallo.', '--reply', 'Guten Tag.')
+            args.turn_id = f'tg:chat:{language}'
             with (patch.object(social, 'edge_sonia', return_value=b'mp3') as tts,
                   redirect_stdout(io.StringIO())):
                 social.speak_turn(SemanticMemory(self.path), args, play=lambda _: True,
                                   authority=lambda: (None, None, True))
-            tts.assert_called_once_with('Guten Tag.', expected)
+            call, kwargs = tts.call_args
+            self.assertEqual(call, ('Guten Tag.', expected))
+            self.assertTrue(callable(kwargs['on_first_byte']))
+            tts.assert_called_once()
         with self.assertRaises(ValueError):
             social.voice_for_language('de', 'en-GB-SoniaNeural')
         with self.assertRaises(ValueError):
@@ -183,47 +192,26 @@ class RelayTests(unittest.TestCase):
         session = Session(self.path.read_text())
         args = SimpleNamespace(heard_text='Hallo', reply='Hallo zurück', person_id=None,
                                memory_updates_json=None, speaker_gain=3.0, language='de',
-                               bridge_url='http://beep.invalid:8766')
-        def delivered(local_bank, cli):
+                               bridge_url='http://beep.invalid:8766', sink='robot_speaker',
+                               turn_id='tg:chat:de', telegram_audio_out=None)
+        def delivered(local_bank, cli, *, report):
             self.assertEqual(cli.language, 'de')
             local_bank.record_conversation(heard_text=args.heard_text, spoken_reply=args.reply)
-            print(json.dumps({'state':'replied','memory_written':True}))
+            report({'state':'replied','memory_written':True,'audio_confirmed':True})
         with (patch.object(host_relay, 'HOST_MEMORY', Path(self.tmp.name)/'german_bank.json'),
               patch.object(host_relay, 'speak_turn', side_effect=delivered)):
             self.assertEqual(host_relay.direct_turn(session, 'xsrf', args)['verified_conversation_count'], 1)
 
-    def test_host_relays_audio_and_verifies_cleanup_without_chat_api(self):
-        class Response:
-            status_code = 200
-            def __init__(self, content=None): self.content = content
-            def raise_for_status(self): pass
-            def json(self): return {'content': self.content}
-        class Session:
-            def __init__(self): self.upload = None; self.reads = 0
-            def put(self, url, headers, json, timeout):
-                self.upload = json['content']
-                self.asserted_url = url
-                return Response()
-            def get(self, url, timeout):
-                self.reads += 1
-                if self.reads == 1: return Response(self.upload)
-                result = Response(); result.status_code = 404
-                return result
-            def delete(self, *args, **kwargs):
-                raise AssertionError('unlink should not need delete-to-trash fallback')
-        session = Session()
+    def test_jupyter_cannot_bypass_guarded_audio_path(self):
         args = SimpleNamespace(read_context=False, heard_text='Hallo', reply='Hallo zurück',
-            memory_updates_json=None, person_id=None, speaker_gain=4.0, language='de')
-        outputs = AsyncMock(side_effect=[{'state':'replied','memory_written':True},
-                                         {'removed':True}])
-        with (patch.object(host_relay, 'login', return_value=(session, 'xsrf')),
-              patch.object(host_relay, 'edge_sonia', return_value=b'fake-mp3') as tts,
-              patch.object(host_relay, 'execute', outputs)):
-            result = host_relay.relay(args)
-        tts.assert_called_once_with('Hallo zurück', 'de-DE-TanjaNeural')
-        self.assertTrue(result['memory_written'])
-        self.assertIn('relay-', session.asserted_url)
-        self.assertEqual(session.reads, 2)
+                               memory_updates_json=None, sink='robot_speaker', turn_id='tg:1:2',
+                               bridge_url=None, telegram_audio_out=None)
+        with patch.object(host_relay, 'login') as login:
+            with self.assertRaisesRegex(ValueError, 'requires --bridge-url'):
+                host_relay.relay(args)
+        login.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'read-context only'):
+            host_relay.remote_code({'mode': 'speak'})
 
     def test_direct_host_turn_syncs_only_memory_after_confirmed_receipt(self):
         bank = SemanticMemory(self.path)
@@ -244,13 +232,13 @@ class RelayTests(unittest.TestCase):
         args = SimpleNamespace(heard_text='The direct path, please.',
             reply='The Jupyter luggage has been removed.', person_id=None,
             memory_updates_json=None, speaker_gain=3.0,
-            bridge_url='http://100.100.141.33:8766')
-        def delivered(local_bank, cli):
+            bridge_url='http://fake.invalid:8766', sink='robot_speaker', turn_id='tg:chat:7', telegram_audio_out=None)
+        def delivered(local_bank, cli, *, report):
             self.assertEqual(cli.bridge_url, args.bridge_url)
             local_bank.record_conversation(heard_text=args.heard_text,
                                            spoken_reply=args.reply)
-            print(json.dumps({'state':'replied','memory_written':True,
-                              'tts_s':1.0,'http_playback_s':2.0,'memory_commit_s':0.01}))
+            report({'state':'replied','memory_written':True,'audio_confirmed':True,
+                    'tts_s':1.0,'http_playback_s':2.0,'memory_commit_s':0.01})
         with (patch.object(host_relay, 'HOST_MEMORY', Path(self.tmp.name)/'host_bank.json'),
               patch.object(host_relay, 'speak_turn', side_effect=delivered)):
             result = host_relay.direct_turn(session, 'xsrf', args)
