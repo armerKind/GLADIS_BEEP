@@ -77,11 +77,14 @@ not a sandbox for third-party code or permission to upload images.
   backlog or replay after a disconnect. The socket rotates across identity,
   map and exact lease changes and is closed on observer exit. Provider failures
   back off, and the next eligible turn uses current evidence. Only text output
-  is enabled, with no tool declarations, no action steps and no audio input.
-  The Live API does not offer a constrained JSON decoder; locally validated,
-  camera-citing `GoalProposal` objects go to the same canonical writer and
-  unchanged 10 s evidence fence. Test with synthetic media first; enabling a
-  longer stream of real camera data needs separate authorization.
+  is enabled, with no action tools, action steps or audio input. The sole
+  function declaration, `propose_goal`, carries four advisory fields. The
+  adapter validates the exact turn ID and camera citation, binds trusted clock
+  and ownership metadata locally, and sends a fixed protocol acknowledgement.
+  The acknowledgement executes nothing and does not imply goal admission.
+  Prose cannot supply a proposal. Camera-citing `GoalProposal` objects go to
+  the same canonical writer and unchanged 10 s evidence fence. Test with
+  synthetic media first; real camera streaming needs separate authorization.
 - `--memory-file` gives either strategy an optional bounded excerpt of
   confirmed speech memory. No visual-trait fields are sent; the file is not
   written. `--no-cloud-vision` rejects the camera flag and strips any restored

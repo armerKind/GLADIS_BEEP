@@ -24,7 +24,7 @@ from beep_eyes.gemini import GEMINI_ROBOTICS_ER2, GeminiVisionClient
 from beep_eyes.gemini_streaming import GeminiLiveSession
 from PIL import Image
 from scripts import run_beep_life_loop
-from test_eyes_gemini_streaming import FakeLiveConnector, FakeLiveSocket, text_chunks
+from test_eyes_gemini_streaming import FakeLiveConnector, FakeLiveSocket, text_chunks, tool_call, tool_responses
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'cap_confirmation_window0.json'
 PERCEPTION = json.loads(FIXTURE.read_text())['response']
@@ -693,8 +693,8 @@ class LiveLifeLoopTests(unittest.TestCase):
             context = packet['context']
             contexts.append(context)
             self.assertEqual({e['source'] for e in context['window']['events']}, {'camera', 'lidar'})
-            return text_chunks(json.dumps({**packet['bindings'], 'goal_name': 'observe',
-                'source_event_ids': context['window']['source_event_ids'], 'reason': 'Observe the current snapshot.'}))
+            return [tool_call({'proposal_id': f"live-{context['window']['sequence']}", 'goal_name': 'observe',
+                'source_event_ids': context['window']['source_event_ids'], 'reason': 'Observe the current snapshot.'})]
 
         old, new = FakeLiveSocket(respond), FakeLiveSocket(respond)
         connect = FakeLiveConnector(old, new)
@@ -723,6 +723,8 @@ class LiveLifeLoopTests(unittest.TestCase):
         for socket in (old, new):
             frame = socket.sent[1]['realtimeInput']['video']
             self.assertEqual(base64.b64decode(frame['data']), self.bridge.jpeg)
+            self.assertEqual(tool_responses(socket), [dict(id='test-call', name='propose_goal',
+                                                            response={'status': 'advisory_recorded'})])
         self.assertEqual(self.bridge.paths.count('/frame.jpg'), 2)
         self.assertTrue(old.closed.is_set())
         loop.close()
@@ -775,6 +777,43 @@ class LiveLifeLoopTests(unittest.TestCase):
                 self.assertTrue(socket.closed.is_set())
                 self.assertTrue(worker.done() or kind == 'close')
         self.assertEqual(set(self.bridge.paths), {'/mission', '/frame.jpg'})
+
+    def test_live_stream_rejects_bad_tool_proposals_before_acknowledgement(self):
+        for fault in ('id', 'extra_field', 'missing_field', 'citation', 'unknown_tool', 'plain_text'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                def respond(text):
+                    window = json.loads(text.split('Observation JSON:\n', 1)[1])['context']['window']
+                    reply: dict[str, object] = dict(proposal_id=f"live-{window['sequence']}", goal_name='observe',
+                                 source_event_ids=window['source_event_ids'], reason='Observe the current snapshot.')
+                    if fault == 'id':
+                        reply['proposal_id'] = 'live-old'
+                    elif fault == 'extra_field':
+                        reply['steps'] = []
+                    elif fault == 'missing_field':
+                        del reply['reason']
+                    elif fault == 'citation':
+                        reply['source_event_ids'] = [e['event_id'] for e in window['events'] if e['source'] == 'lidar']
+                    elif fault == 'plain_text':
+                        return text_chunks(json.dumps(reply))
+                    return [tool_call(reply, name='unknown' if fault == 'unknown_tool' else 'propose_goal')]
+
+                socket = FakeLiveSocket(respond)
+                jobs = ManualJobs()
+                self.bridge.jpeg = self.snapshot_jpeg('gray')
+                with (patch.dict(os.environ, {'GEMINI_API_KEY': 'fake-live-key'}, clear=True),
+                      LiveLifeLoop(Path(root), self.transport, no_cloud_vision=False,
+                          factories=live_producer_factories(gemini_er2_streaming=True,
+                              streaming_connect=FakeLiveConnector(socket)),
+                          clock=lambda: self.bridge.now, submit=jobs.submit) as loop):
+                    self.check_phase(loop, 'stationary_observe')
+                    jobs.run('camera')
+                    self.check_phase(loop, 'stationary_observe')
+                    jobs.run('model')
+                    report = self.check_phase(loop, 'stationary_observe')
+                self.assertEqual(report['goal_revision'], 0)
+                self.assertEqual(report['producer_outcomes'], {'model_error': 1})
+                self.assertEqual(tool_responses(socket), [])
+                self.assertTrue(socket.closed.is_set())
 
     def test_live_stream_cli_conflicts_fail_before_bridge_or_credentials(self):
         for conflict in ('--no-cloud-vision', '--gemini-er2-camera', '--gemini-strategy', '--hermes-strategy'):

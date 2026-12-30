@@ -1,4 +1,4 @@
-"""Bounded, tool-free Gemini Robotics Live API transport for screened snapshots."""
+"""Bounded Gemini Live transport for screened snapshots and advisory proposals."""
 from __future__ import annotations
 
 import asyncio
@@ -21,6 +21,21 @@ MAX_PROMPT_BYTES = 16_384
 MAX_REPLY_BYTES = 8192
 MAX_MESSAGE_BYTES = 65_536
 MAX_TURN_MESSAGES = 96
+_PROPOSE_GOAL = 'propose_goal'
+_GOAL_NAMES = ('explore', 'observe', 'rest')
+_PROPOSAL_PROPERTIES = {
+    'proposal_id': {'type': 'STRING'},
+    'goal_name': {'type': 'STRING', 'enum': list(_GOAL_NAMES)},
+    'source_event_ids': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+    'reason': {'type': 'STRING'},
+}
+_PROPOSAL_TOOL = {'functionDeclarations': [{
+    'name': _PROPOSE_GOAL,
+    'description': 'Submit one read-only advisory observation. Does not execute any action.',
+    'behavior': 'BLOCKING',
+    'parameters': {'type': 'OBJECT', 'properties': _PROPOSAL_PROPERTIES,
+                   'required': list(_PROPOSAL_PROPERTIES)},
+}]}
 
 
 class LiveSocket(Protocol):
@@ -66,6 +81,26 @@ def _payload_size(text: str | bytes) -> int:
     return len(text.encode('utf-8')) if isinstance(text, str) else len(text)
 
 
+def _proposal_call(tool_call: object) -> tuple[str, dict]:
+    calls = tool_call['functionCalls'] if isinstance(tool_call, dict) and set(tool_call) == {'functionCalls'} else None
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise GeminiError('Gemini Live expected one advisory function call')
+    call = calls[0]
+    if call.get('name') != _PROPOSE_GOAL or set(call) != {'name', 'id', 'args'}:
+        raise GeminiError('Gemini Live returned an unsupported function call')
+    call_id, args = call['id'], call['args']
+    if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 256:
+        raise GeminiError('Gemini Live returned an invalid function call ID')
+    if (not isinstance(args, dict) or args.keys() != _PROPOSAL_PROPERTIES.keys()
+            or not isinstance(args['proposal_id'], str) or not isinstance(args['reason'], str)
+            or args['goal_name'] not in _GOAL_NAMES or not isinstance(args['source_event_ids'], list)
+            or not all(isinstance(item, str) for item in args['source_event_ids'])):
+        raise GeminiError('Gemini Live returned invalid advisory arguments')
+    if _payload_size(json.dumps(args, ensure_ascii=False, separators=(',', ':'))) > MAX_REPLY_BYTES:
+        raise GeminiError('Gemini Live reply exceeds size limit')
+    return call_id, args
+
+
 class GeminiLiveSession:
     """One lazy socket worker and one in-flight heartbeat, with no frame queue.
 
@@ -99,7 +134,7 @@ class GeminiLiveSession:
         return cls(key, **kwargs)
 
     def propose(self, prompt: str, jpeg: bytes, *, scope: tuple,
-                validate: Callable[[dict], dict] | None = None) -> dict | None:
+                validate: Callable[[dict], dict]) -> dict | None:
         if _payload_size(prompt) > MAX_PROMPT_BYTES:
             raise GeminiError('Gemini Live prompt exceeds size limit')
         ensure_visible(jpeg)  # Before encoding, opening a socket, or sending anything.
@@ -142,9 +177,7 @@ class GeminiLiveSession:
             if now < self._retry_at or now - self._last_frame_at < 1.:
                 return None  # Drop this heartbeat, never delay/queue its image.
             try:
-                reply = await asyncio.wait_for(self._turn(prompt, jpeg, scope), timeout=self._timeout_s)
-                if validate is not None:
-                    reply = validate(reply)
+                reply = await asyncio.wait_for(self._turn(prompt, jpeg, scope, validate), timeout=self._timeout_s)
             except Exception as exc:
                 await self._drop()
                 self._failures = min(self._failures + 1, 4)
@@ -163,19 +196,23 @@ class GeminiLiveSession:
         if not isinstance(raw, (str, bytes)) or _payload_size(raw) > MAX_MESSAGE_BYTES:
             raise GeminiError('Gemini Live message exceeds size limit')
         message = _json_object(raw)
-        if any(key in message for key in ('toolCall', 'toolCallCancellation', 'goAway', 'error')):
+        if any(key in message for key in ('toolCallCancellation', 'goAway', 'error')):
             raise GeminiError('Gemini Live turn interrupted or requested an unsupported operation')
         return message
 
-    async def _turn(self, prompt, jpeg, scope):
+    async def _turn(self, prompt, jpeg, scope, validate):
         if self._socket is None:
             self._socket = await self._connect(self._api_key)
             await self._socket.send(json.dumps({'setup': {
                 'model': f'models/{MODEL}', 'generationConfig': {'responseModalities': ['TEXT'],
-                'maxOutputTokens': 1024, 'thinkingConfig': {'thinkingLevel': 'LOW'}}, 'tools': [],
+                'maxOutputTokens': 2048, 'thinkingConfig': {'thinkingLevel': 'LOW'}}, 'tools': [_PROPOSAL_TOOL],
+                'systemInstruction': {'parts': [{'text': 'You are a read-only observation model. '
+                    'Respond to each user turn solely by calling propose_goal exactly once. '
+                    'After the acknowledgement, end the turn silently. Never output prose, '
+                    'audio, instructions, or action steps.'}]},
             }}))
             ready = await self._receive(self._socket)
-            if not isinstance(ready.get('setupComplete'), dict) or 'serverContent' in ready:
+            if not isinstance(ready.get('setupComplete'), dict) or set(ready) - {'setupComplete', 'usageMetadata'}:
                 raise GeminiError('Gemini Live setup was not confirmed')
             self._scope, self._opened_at, self._turns = scope, self._clock(), 0
         socket = self._socket
@@ -183,10 +220,24 @@ class GeminiLiveSession:
         self._last_frame_at = self._clock()  # Count ambiguous sends against the rate budget too.
         await socket.send(json.dumps(video))
         await socket.send(json.dumps({'realtimeInput': {'text': prompt}}))
-        chunks = []
-        size = 0
+        proposal = None
+        text_bytes = 0
         for _ in range(MAX_TURN_MESSAGES):
             message = await self._receive(socket)
+            if 'toolCall' in message:
+                if proposal is not None or set(message) - {'toolCall', 'usageMetadata'}:
+                    raise GeminiError('Gemini Live returned multiple or mixed advisory calls')
+                call_id, args = _proposal_call(message['toolCall'])
+                try:
+                    proposal = validate(args)
+                except Exception as exc:
+                    raise GeminiError('Gemini Live advisory proposal failed local validation') from exc
+                # This acknowledges the envelope only; canonical admission is
+                # still performed later by LiveLifeLoop. No callable is dispatched.
+                await socket.send(json.dumps({'toolResponse': {'functionResponses': [{
+                    'id': call_id, 'name': _PROPOSE_GOAL, 'response': {'status': 'advisory_recorded'},
+                }]}}))
+                continue
             content = message.get('serverContent')
             if content is None:
                 if not set(message) <= {'sessionResumptionUpdate', 'usageMetadata'}:
@@ -199,20 +250,18 @@ class GeminiLiveSession:
                 raise GeminiError('invalid Gemini Live model turn')
             for part in turn.get('parts', []):
                 if (not isinstance(part, dict) or set(part) - {'text', 'thought', 'thoughtSignature'}
-                        or not isinstance(part.get('text'), str)):
+                        or ('text' in part and not isinstance(part['text'], str))):
                     raise GeminiError('Gemini Live returned a non-text part')
-                size += _payload_size(part['text'])
-                if size > MAX_REPLY_BYTES:
+                text = part.get('text', '')
+                text_bytes += _payload_size(text)
+                if text_bytes > MAX_REPLY_BYTES:
                     raise GeminiError('Gemini Live reply exceeds size limit')
-                if part.get('thought') is not True:
-                    chunks.append(part['text'])
+                # Discard all prose and thoughts, including any continuation
+                # after the acknowledgement. They cannot supply a proposal.
             if content.get('turnComplete') is True:
-                text = ''.join(chunks).strip()
-                # Live does not expose server-side structured outputs. Allow a
-                # JSON fence only when it encloses the entire bounded reply.
-                if text.startswith('```json\n') and text.endswith('\n```'):
-                    text = text[8:-4]
-                return _json_object(text)
+                if proposal is None:
+                    raise GeminiError('Gemini Live turn completed without an advisory call')
+                return proposal
         raise GeminiError('Gemini Live turn exceeds message limit')
 
     async def _drop(self):
