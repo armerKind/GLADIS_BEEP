@@ -14,3 +14,11 @@ SLAM map revision 0 reported `verified`, but all six samples had `usable=false` 
 - Tailscale SSH required interactive reauthorization. The alternate Jupyter endpoint was reachable, but authenticated access over the Tailscale origin was not established. No remote files or services were changed.
 - **A — text only:** Not run. Requires the exact deployed source, restart of `beep-bridge.service` only, and fresh readback proving stopped/unowned, fresh LiDAR and usable verified SLAM.
 - **B — vision:** Not run. Requires the same stationary gates and separate operator confirmation that the lens cap is off and the room is clear for a snapshot upload. No real JPEG, latency, or proposal admission measurement exists for this attempt.
+
+## Follow-up after SSH authorization
+
+Tailscale SSH was authorized. The installed bridge file hash matched `f21757a`, not the P0 target. Both required local Python dependency hashes matched `4b29764`. The loaded bridge unit uses the app backend; the vendor app was already active. No file was uploaded and neither service was restarted.
+
+The restart was withheld after reviewing the approved source and the actual boot events. The approved bridge always calls `stop_burst(1)` on startup. If the app STOP fails, the SDK fallback initializes the SDK and can apply body height and shoulder attitude before sending STOP. This boot recorded `sdk_motion_profile`, `sdk_init`, `sdk_send stop` and `stop_burst` with `app_ok=false`, `sdk_ok=true`. This is evidence of a posture-setting command path, not evidence that the hardware changed stance. SSH authorization did not authorize that startup behavior under the no-posture constraint.
+
+A fresh `/mission` and `/status` pair confirmed stopped and unowned, with no active mission, scan count 3358, scan ages 0.004 and 0.044 s, and the same unusable SLAM pose guard. Tests A and B remain unrun; no camera reads, cloud calls, bridge writes, posture commands or motion commands were issued by the observer.
