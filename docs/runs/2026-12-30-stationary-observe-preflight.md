@@ -1,6 +1,6 @@
-# 2026-12-30 — Stationary LiveLifeLoop smoke preflight (blocked)
+# 2026-12-30 — Stationary LiveLifeLoop deployment and smoke tests
 
-**Outcome:** Preflight only. No deployment, service restart, posture or motion command, bridge write, camera read, or provider call. The text and vision smoke tests did not run.
+**Final outcome:** The exact P0 bridge was deployed with one approved bridge-only restart. Stationary text-only and single-snapshot vision smoke tests passed. Neither test dispatched motion or wrote to the bridge. The initial preflight was blocked as recorded below.
 
 ## Read-only telemetry
 
@@ -31,4 +31,13 @@ On the new bridge boot the app STOP succeeded (`app_ok=true`, `sdk_ok=false`); n
 
 **Test A — pass.** The `--gemini-strategy --no-cloud-vision` CLI stayed in `stationary_observe` for all 15 polls against live BEEP telemetry. It made exactly 15 GET `/mission` requests, no camera reads and no bridge writes. The single Gemini ER 2 request contained only bounded LiDAR evidence and took 4.510676 s. At a window age of 4.570385 s, the supervisor admitted an advisory `explore` proposal (`goal_revision` 0 → 1). `http_permission=read_only`, `motor_authority=false`, `dispatch_performed=false`. The independent post-run `/status` verified the same boot and last command, stopped/unowned, and usable verified SLAM. No patrol, walk, or gesture was requested or dispatched.
 
-**Test B — held.** No camera read or upload was performed. Separate operator confirmation that the lens cap is off and the room is clear for snapshot upload is still required.
+Test B was held pending separate lens-cap and room-clear confirmation.
+
+## Test B — stationary vision passed
+
+The operator confirmed the cap was off and the room was clear for one snapshot upload. Fresh readback confirmed the same deployed boot, stopped and unowned, with fresh LiDAR and usable verified SLAM. The real `--gemini-strategy --gemini-er2-camera` CLI ran from a fresh output directory for 15 polls, all in `stationary_observe`. An audit allowed only GET `/mission`, `/frame.jpg`, and `/status`; it rechecked the stationary owner and last command immediately before the single capture and before upload.
+
+- Exactly one 640×480, 34,431-byte JPEG passed local decode and the visibility gate before upload. Mean luminance was 48.74 and standard deviation 52.08 after the gate's crop/sample. The bridge reported a new frame and matching byte count. No JPEG was saved to disk or included in repository artifacts.
+- One Gemini ER 2 request combined this JPEG with LiDAR evidence and returned in **4.171723 s**. The admitted advisory `observe` proposal cited the camera (`camera_cited=true`) and advanced `goal_revision` **0 → 1**.
+- Host frame-request start to admission was **4.971542 s**; host JPEG receipt to admission was **4.576053 s**. Hardware exposure time was not available. The supervisor's conservative robot-clock evidence age was **5.000090 s**, below the unchanged 10.0 s fence.
+- Readback: 15 observer GET `/mission` polls, 4 independent GET `/mission` guards, 1 GET `/frame.jpg`, and 1 final GET `/status`. Zero bridge writes, no motion/gesture dispatch, `http_permission=read_only`, and `motor_authority=false`. Final readback confirmed the same boot and last command, still stopped and unowned with fresh LiDAR and usable verified SLAM.
