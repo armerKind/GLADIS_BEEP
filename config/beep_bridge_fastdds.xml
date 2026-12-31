@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <!-- Keep the bridge subscriber independent of Fast DDS shared memory left
+       by another local participant after a service replacement. -->
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>beep_bridge_udp</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="beep_bridge_udp" is_default_profile="true">
+    <rtps>
+      <userTransports><transport_id>beep_bridge_udp</transport_id></userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

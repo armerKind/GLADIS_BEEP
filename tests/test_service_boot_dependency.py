@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 from beep_bridge import beep_bridge as bridge
 from scripts.beep_sensor_boot import BootScans, wait_for_scans
@@ -39,6 +40,14 @@ class ServiceBootDependencyTests(unittest.TestCase):
         self.assertIn('robot_state_publisher', launch)
         for forbidden in ('yahboom_base', 'yahboom_dog_joint_state', 'DOGZILLA'):
             self.assertNotIn(forbidden, launch)
+
+    def test_bridge_has_explicit_udp_only_profile_without_touching_sensor_services(self):
+        unit = (ROOT / 'systemd/beep-bridge.service.d/ros-transport.conf').read_text()
+        self.assertIn('FASTRTPS_DEFAULT_PROFILES_FILE=/home/pi/beep_bridge/config/beep_bridge_fastdds.xml', unit)
+        profile = ElementTree.parse(ROOT / 'config/beep_bridge_fastdds.xml')
+        namespace = {'f': 'http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles'}
+        self.assertEqual(profile.findtext('.//f:transport_descriptor/f:type', namespaces=namespace), 'UDPv4')
+        self.assertEqual(profile.findtext('.//f:rtps/f:useBuiltinTransports', namespaces=namespace), 'false')
 
     def test_app_startup_waits_for_vendor_stop_and_does_not_adjust_posture(self):
         with (patch.dict(bridge.state, posture_uncertain=True), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
