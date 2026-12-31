@@ -1,6 +1,6 @@
 # 2026-12-31 — Stationary streaming and boot readiness
 
-**Outcome:** P3 Part 1 deployed and its admission capability verified. Real-camera streaming did not admit a proposal and uploaded no JPEG. The subsequent stationary sensor/bridge service bring-up passed after a bridge-only ROS transport change. A whole-Pi cold boot and motion readiness were not tested.
+**Outcome:** P3 Part 1 deployed and its admission capability verified. The initial real-camera streaming attempts did not upload a JPEG or admit a proposal; the later brighter-view retry passed. The stationary sensor/bridge service bring-up passed after a bridge-only ROS transport change. A whole-Pi cold boot and motion readiness were not tested.
 
 ## Exact P3 deployment and sensor recovery
 
@@ -25,3 +25,10 @@ Both attempts had zero bridge HTTP writes, no motion authority, no dispatch, and
 - Independent Tailscale readback across four samples: scans **854 → 869**, ages **0.058–0.085 s**, valid pose and usable verified SLAM, stopped/unowned, no mission, semantic execution disabled, audio-admission capability present. Cold posture remains intentionally uncertain. No posture action, patrol, walk, gesture, live speaker playback or whole-Pi reboot was requested or dispatched during this commissioning. Verified a stationary service bring-up, not a power-cycle or clearance to move.
 
 Host verification: 579 tests passed with `NO_PROXY=127.0.0.1,localhost`, plus compilation and `git diff --check`. The Pi compiled the deployed source and resolved the sensor-only ROS launch before its stationary bring-up.
+
+## Brighter-view streaming retry — pass
+
+- Before capture, `GET /mission` confirmed no active mission, `moving=false`, `motion_lease_id=null`, fresh LiDAR (0.032 s scan age), valid SLAM pose and usable SLAM with a verified map revision. The bounded `--live-observe-only --gemini-er2-streaming --max-polls 15` run used a fresh scratch directory, a 2.5 s HTTP read budget and the unchanged 10.0 s evidence fence. All 15 polls stayed in `stationary_observe`; one screened JPEG was captured and sent once.
+- The 640×480 JPEG passed the local visibility gate: mean luminance **38.36**, standard deviation **37.05**, size 75,325 bytes. WebSocket setup took **0.228898 s**. The advisory call validated at **2.392536 s** after JPEG receipt; the completed proposal was ready at **2.937593 s** and canonically admitted at **3.354051 s**. These are host JPEG-receipt timings, not measured sensor-exposure timings. Robot-clock evidence age at admission was **3.543178 s**, below the 10.0 s fence.
+- One advisory `observe` proposal was admitted on poll 8 with `camera_cited=true`; `goal_revision` advanced **0 → 1** and stayed there. The static advisory acknowledgement was sent and the WebSocket closed cleanly. The bridge audit recorded zero HTTP writes, no motion authority, no dispatch, and no raw JPEG or provider reply logging.
+- Final `GET /mission` and `GET /status` confirmed the same boot and last command, still stopped and unowned, with no active mission, fresh LiDAR (scan count 4859, age 0.016 s), usable verified SLAM, and semantic execution disabled. No patrol, walk, gesture, posture action or speaker playback was issued.
