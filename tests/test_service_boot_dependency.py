@@ -1,6 +1,11 @@
 """Prevent BEEP's boot-time vendor/bridge ordering cycle."""
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+from beep_bridge import beep_bridge as bridge
+from scripts.beep_sensor_boot import BootScans, wait_for_scans
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +26,69 @@ class ServiceBootDependencyTests(unittest.TestCase):
         self.assertIn('DOGZILLA_SKIP_STARTUP_ACTION=1', vendor)
         self.assertIn('WantedBy=multi-user.target', vendor)
         self.assertIn('WantedBy=multi-user.target', bridge)
+
+    def test_mapper_waits_for_sensor_data_notification_not_process_activity(self):
+        unit = (ROOT / 'systemd/YahboomStart.service.d/beep-sensors.conf').read_text()
+        mapper = (ROOT / 'systemd/beep-cartographer.service.d/sensor-ready.conf').read_text()
+        self.assertIn('Type=notify', unit)
+        self.assertIn('NotifyAccess=main', unit)
+        self.assertIn('Requires=YahboomStart.service', mapper)
+        self.assertIn('After=YahboomStart.service', mapper)
+        launch = (ROOT / 'scripts/beep_sensor_stack.launch.py').read_text()
+        self.assertIn('ms200_scan.launch.py', launch)
+        self.assertIn('robot_state_publisher', launch)
+        for forbidden in ('yahboom_base', 'yahboom_dog_joint_state', 'DOGZILLA'):
+            self.assertNotIn(forbidden, launch)
+
+    def test_app_startup_waits_for_vendor_stop_and_does_not_adjust_posture(self):
+        with (patch.dict(bridge.state, posture_uncertain=True), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
+              patch.object(bridge, 'app_send', side_effect=[ConnectionRefusedError(), None]) as app,
+              patch.object(bridge, 'sdk_send') as sdk, patch.object(bridge.time, 'sleep')):
+            self.assertTrue(bridge.initialize_app_startup())
+            self.assertEqual([call.args for call in app.call_args_list], [('stop',), ('stop',)])
+            sdk.assert_not_called()
+            self.assertIs(bridge.state['startup_app_stop_confirmed'], True)
+            self.assertIs(bridge.state['posture_uncertain'], True)
+
+    def test_unavailable_app_boot_fails_closed_but_active_stop_fallback_is_unchanged(self):
+        with (patch.dict(bridge.state, posture_uncertain=True), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
+              patch.object(bridge, 'app_send', side_effect=ConnectionRefusedError()) as app,
+              patch.object(bridge, 'sdk_send') as sdk, patch.object(bridge.time, 'sleep')):
+            self.assertFalse(bridge.initialize_app_startup())
+            self.assertEqual(app.call_count, 6)
+            sdk.assert_not_called()
+            with self.assertRaisesRegex(bridge.MotionBusy, 'startup'):
+                bridge.begin_motion('posture', allow_posture=True)
+            self.assertIsNone(bridge.stop_burst(1))
+            sdk.assert_called_once_with('stop')
+            self.assertIs(bridge.state['startup_app_stop_confirmed'], False)
+
+    def test_three_distinct_recent_scans_not_graph_presences_release_gate(self):
+        def scan(seq, frame='laser_frame', distance=1.):
+            return SimpleNamespace(header=SimpleNamespace(frame_id=frame,
+                stamp=SimpleNamespace(sec=1, nanosec=seq)), ranges=[distance] * 30,
+                range_min=.05, range_max=20.)
+
+        scans = BootScans()
+        for i in range(3):
+            scans.observe(scan(1), i * .1)
+        self.assertFalse(scans.ready(.2))
+        scans.observe(scan(2, 'wrong_frame'), .3)
+        scans.observe(scan(3, distance=float('inf')), .4)
+        for i in range(5, 8):
+            scans.observe(scan(i), i * .1)
+        self.assertTrue(scans.ready(.75))
+        self.assertFalse(scans.ready(1.4))
+
+    def test_silent_publisher_has_bounded_startup_and_no_readiness(self):
+        clock = [0.]
+        proc = SimpleNamespace(poll=lambda: None)
+
+        def spin(duration):
+            clock[0] += duration
+
+        self.assertFalse(wait_for_scans(proc, spin, lambda: clock[0], BootScans(), timeout_s=1.))
+        self.assertEqual(clock[0], 1.)
 
 
 if __name__ == '__main__':

@@ -67,6 +67,14 @@ The repository units are in `systemd/`. The bridge service sources ROS 2 Foxy an
 
 `YahboomStart.service` is the authoritative vendor launch for the MS200 LiDAR on `/dev/ttyAMA1`. Keep the redundant `XGO_Start.service` disabled: both vendor units launch `oradar_scan`, and two publishers competing for the same serial port can leave `/scan` advertised but silent.
 
+### Stationary cold-start readiness
+
+The boot-readiness drop-ins retain `YahboomStart.service` as the sole LiDAR owner but run only the vendor MS200 sensor/laser transform and the robot description's static geometry. The old vendor `/cmd_vel` subscriber and SDK joint readers are not started; they opened the actuator serial port alongside the app. Cartographer does not require motor odometry or IMU for this configuration. Dynamic limb visualization from vendor joint telemetry is no longer provided by this sensor service.
+
+- Install `scripts/beep_sensor_boot.py` and `scripts/beep_sensor_stack.launch.py` together under `/home/pi/beep_bridge/scripts/`, plus `systemd/YahboomStart.service.d/beep-sensors.conf` and `systemd/beep-cartographer.service.d/sensor-ready.conf` under the corresponding `/etc/systemd/system/` drop-in directories. Back up files first; keep `XGO_Start.service` disabled and any transient LiDAR recovery unit stopped before starting the permanent sensor service. Never launch both serial owners. Reload systemd unit definitions after installation.
+- `YahboomStart` notifies readiness only after three advancing recent MS200 scan stamps from a unique publisher; it tries the sensor-only launch at most twice before failing closed. Cartographer waits for that startup notification, then occupancy publication follows Cartographer. The bridge remains available for diagnostics if sensors fail. Check advancing `/status` scan counts, fresh ranges and `slam.usable=true` with a verified revision rather than merely reading unit states.
+- App-mode bridge startup retries the existing vendor STOP without initializing the SDK or adjusting posture. Failure leaves `startup_app_stop_confirmed=false` and denies motion leases, rather than treating a listening HTTP socket as motor readiness. Explicit emergency STOP retains its original fallback behavior. A healthy boot still starts **stationary and unarmed**: the existing physical posture/mission gates are not cleared by software boot, and no patrol starts automatically.
+
 ## Jupyter is an onboard maintenance path
 
 JupyterLab listens on port `8888` on BEEP. The browser may run on GLADIS, but notebook kernels and commands execute on BEEP's Raspberry Pi. The helpers use Jupyter because it has sometimes remained easier to authorize than Tailscale SSH.

@@ -225,6 +225,7 @@ state = {
     "motion_cancelled": False,
     "motion_lease_id": None,
     "motion_lease_source": None,
+    "startup_app_stop_confirmed": None,  # Set by main() for deployed app mode.
     "last_frame_at": None,
     "last_frame_bytes": None,
     "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "dead_reckoning", "confidence": 0.25, "scan_match_score": None},
@@ -245,7 +246,8 @@ _idle_gesture_preflight = None  # Short-lived bridge-issued one-use idle authori
 
 
 def _stationary_audio_posture(status):
-    return (status.get("moving") is False and status.get("posture_uncertain") is False
+    return (status.get("startup_app_stop_confirmed") is not False
+            and status.get("moving") is False and status.get("posture_uncertain") is False
             and (status.get("posture") == "standing" or
                  (status.get("posture") == "sitting" and status.get("posture_action_acknowledged") is True)))
 
@@ -428,6 +430,8 @@ def begin_motion(source="api", max_duration=600.0, *, allow_posture=False):
         if allow_posture and source != "posture":
             raise ValueError("posture lease reserved for posture endpoint")
         with state_lock:
+            if state.get("startup_app_stop_confirmed") is False:
+                raise MotionBusy("vendor app STOP not confirmed after startup")
             if (state["posture"] != "standing" or state["posture_uncertain"]) and not allow_posture:
                 raise MotionBusy("locomotion refused while sitting")
         if _active_motion_lease is not None:
@@ -1211,7 +1215,9 @@ def observed_stop_burst(n, *, extra=(), owner=None):
         motion_context.stop_observation = previous
 
 
-def stop_burst(n=3):
+def stop_burst(n=3, *, app_startup_only=False):
+    if app_startup_only and MOTOR_BACKEND != "app":
+        raise ValueError("app startup STOP requires the app backend")
     lease = getattr(motion_context, "lease", None)
     if lease is not None and active_motion_lease() is not lease:
         return "stop_ownership_lost"
@@ -1245,7 +1251,7 @@ def stop_burst(n=3):
                 app_errors.append(repr(e))
             time.sleep(0.06)
         # Explicit emergency fallback only after the active backend fails.
-        if not app_ok and (lease is None or active_motion_lease() is lease):
+        if not app_ok and not app_startup_only and (lease is None or active_motion_lease() is lease):
             with sdk_io_lock:
                 for _ in range(n):
                     try:
@@ -1279,6 +1285,8 @@ def stop_burst(n=3):
     err = None if stopped else (errors[-1] if errors else f"{primary}_stop_not_confirmed")
     with state_lock:
         state["moving"] = False
+        if primary == "app" and app_ok and state.get("startup_app_stop_confirmed") is False:
+            state["startup_app_stop_confirmed"] = True
         if err:
             state["last_error"] = err
     completed = time.monotonic()
@@ -4620,11 +4628,31 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+def initialize_app_startup():
+    """Wait for the actual app STOP path, not Type=simple service activation."""
+    with state_lock:
+        state["startup_app_stop_confirmed"] = False
+    error = None
+    for attempt in range(1, 7):
+        error = stop_burst(1, app_startup_only=True)
+        if error is None:
+            remember("startup_app_ready", attempts=attempt)
+            return True
+        if attempt != 6:
+            time.sleep(.5)
+    remember("startup_app_unavailable", attempts=6, error=error)
+    return False  # Serve diagnostics without arming motion/posture.
+
+
 def main():
     MAP_DIR.mkdir(parents=True, exist_ok=True)
     threading.Thread(target=ros_thread, daemon=True).start()
-    stop_burst(1)
-    setup_camera_mode()
+    if MOTOR_BACKEND == "app":
+        if initialize_app_startup():
+            setup_camera_mode()
+    else:
+        stop_burst(1)
+        setup_camera_mode()
     httpd = ThreadingHTTPServer((HTTP_BIND, HTTP_PORT), Handler)
     if MOTOR_BACKEND == "sdk":
         try:
