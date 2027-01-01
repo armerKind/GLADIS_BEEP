@@ -50,17 +50,35 @@ class ServiceBootDependencyTests(unittest.TestCase):
         self.assertEqual(profile.findtext('.//f:rtps/f:useBuiltinTransports', namespaces=namespace), 'false')
 
     def test_app_startup_waits_for_vendor_stop_and_does_not_adjust_posture(self):
-        with (patch.dict(bridge.state, posture_uncertain=True), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
+        with (patch.dict(bridge.state, posture='standing', posture_uncertain=True, sectors={}, moving=False),
+              patch.object(bridge, '_idle_gesture_preflight', None), patch.object(bridge, '_latest_mission', None),
+              patch.object(bridge, 'MOTOR_BACKEND', 'app'),
               patch.object(bridge, 'app_send', side_effect=[ConnectionRefusedError(), None]) as app,
               patch.object(bridge, 'sdk_send') as sdk, patch.object(bridge.time, 'sleep')):
             self.assertTrue(bridge.initialize_app_startup())
             self.assertEqual([call.args for call in app.call_args_list], [('stop',), ('stop',)])
             sdk.assert_not_called()
             self.assertIs(bridge.state['startup_app_stop_confirmed'], True)
-            self.assertIs(bridge.state['posture_uncertain'], True)
+            data = bridge.mission_readback_with_preflight(for_audio=True)
+            self.assertEqual(data['status']['posture'], 'standing')
+            self.assertIs(data['status']['posture_uncertain'], False)
+            self.assertIs(data['status']['posture_action_acknowledged'], False)
+            self.assertIs(data['audio_stationary_admission'], True)
+            self.assertEqual(data['stationary_preflight']['boot_id'], bridge.BOOT_ID)
+            self.assertTrue(data['stationary_preflight']['token'])
+
+    def test_suspected_fall_with_successful_app_stop_does_not_admit_audio(self):
+        with (patch.dict(bridge.state, posture_uncertain=True, sectors={'front': .08, 'rear': .09}),
+              patch.object(bridge, 'MOTOR_BACKEND', 'app'), patch.object(bridge, 'app_send'),
+              patch.object(bridge.time, 'sleep')):
+            self.assertTrue(bridge.initialize_app_startup())
+            data = bridge.mission_readback_with_preflight(for_audio=True)
+            self.assertIs(data['status']['fall_suspected'], True)
+            self.assertIs(data['status']['posture_uncertain'], True)
+            self.assertIsNone(data['stationary_preflight'])
 
     def test_unavailable_app_boot_fails_closed_but_active_stop_fallback_is_unchanged(self):
-        with (patch.dict(bridge.state, posture_uncertain=True), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
+        with (patch.dict(bridge.state, posture_uncertain=True, sectors={}), patch.object(bridge, 'MOTOR_BACKEND', 'app'),
               patch.object(bridge, 'app_send', side_effect=ConnectionRefusedError()) as app,
               patch.object(bridge, 'sdk_send') as sdk, patch.object(bridge.time, 'sleep')):
             self.assertFalse(bridge.initialize_app_startup())
@@ -71,6 +89,12 @@ class ServiceBootDependencyTests(unittest.TestCase):
             self.assertIsNone(bridge.stop_burst(1))
             sdk.assert_called_once_with('stop')
             self.assertIs(bridge.state['startup_app_stop_confirmed'], False)
+            self.assertIs(bridge.state['posture_uncertain'], True)
+            app.side_effect = None
+            self.assertIsNone(bridge.stop_burst(1))
+            self.assertIs(bridge.state['startup_app_stop_confirmed'], True)
+            self.assertIs(bridge.state['posture_uncertain'], True)
+            self.assertIsNone(bridge.mission_readback_with_preflight(for_audio=True)['stationary_preflight'])
 
     def test_three_distinct_recent_scans_not_graph_presences_release_gate(self):
         def scan(seq, frame='laser_frame', distance=1.):

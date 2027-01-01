@@ -221,7 +221,7 @@ state = {
     "moving": False,
     "posture": "standing",
     "posture_action_acknowledged": False,
-    "posture_uncertain": True,  # Cold start is not physical posture evidence.
+    "posture_uncertain": True,  # App startup must establish the controller's default stance.
     "motion_cancelled": False,
     "motion_lease_id": None,
     "motion_lease_source": None,
@@ -1641,6 +1641,14 @@ def ros_thread():
             pass
 
 
+def _fall_suspected(sectors):
+    front, rear = sectors.get("front"), sectors.get("rear")
+    missing = any(sectors.get(name) is None for name in
+                  ("front", "front_left", "front_right", "left", "right", "rear"))
+    return bool(missing and isinstance(front, (int, float)) and
+                isinstance(rear, (int, float)) and front < 0.10 and rear < 0.10)
+
+
 def snapshot(full=False):
     with state_lock:
         out = dict(state)
@@ -1673,13 +1681,9 @@ def snapshot(full=False):
         else:
             slam["usable_reason"] = "ok"
         out["slam"] = slam
-        sectors = out.get("sectors") or {}
-        front_value, rear_value = sectors.get("front"), sectors.get("rear")
-        missing_required = any(sectors.get(name) is None for name in
-                               ("front", "front_left", "front_right", "left", "right", "rear"))
-        out["fall_suspected"] = bool(
-            missing_required and isinstance(front_value, (int, float)) and
-            isinstance(rear_value, (int, float)) and front_value < 0.10 and rear_value < 0.10)
+        out["fall_suspected"] = _fall_suspected(out.get("sectors") or {})
+        if out["fall_suspected"]:
+            out["posture_uncertain"] = True
         if full:
             out["last_run"] = last_run
         elif last_run:
@@ -4632,10 +4636,18 @@ def initialize_app_startup():
     """Wait for the actual app STOP path, not Type=simple service activation."""
     with state_lock:
         state["startup_app_stop_confirmed"] = False
+        state["posture_uncertain"] = True
     error = None
     for attempt in range(1, 7):
         error = stop_burst(1, app_startup_only=True)
         if error is None:
+            with state_lock:
+                # The supported flat-floor controller starts standing. A
+                # startup STOP does not move it or acknowledge a pose action.
+                if not _fall_suspected(state.get("sectors") or {}):
+                    state["posture"] = "standing"
+                    state["posture_action_acknowledged"] = False
+                    state["posture_uncertain"] = False
             remember("startup_app_ready", attempts=attempt)
             return True
         if attempt != 6:
