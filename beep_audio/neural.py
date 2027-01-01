@@ -1,8 +1,9 @@
-"""Local-only 16 kHz speech/keyword models. No downloads or providers at runtime."""
+"""Local-only 16 kHz VAD and ASR. No downloads or providers at runtime."""
 from __future__ import annotations
 
-from math import isfinite
+from math import isfinite, sqrt
 from pathlib import Path
+import struct
 
 from .capture import AudioContractError, _pcm
 
@@ -82,53 +83,50 @@ class SileroVad:
         return 'onset' if self.active else 'end'
 
 
-# The first variant is the upstream lexicon entry. The remaining sequences
-# cover common short/long A and voiced/unvoiced endings without model training.
-KEYWORDS = (('G L AE1 D IH0 S', 'GLADYS'), ('G L AE1 D IH0 Z', 'GLADYS'),
-            ('G L AA1 D IH0 S', 'GLADIS'), ('G L AA1 D IH0 Z', 'GLADIS'),
-            ('G L AA1 D IY0 S', 'GLADIS'))
+WAKE_ASR_SAMPLES = 32000  # At most the opening two seconds (including pre-roll).
+_WHISPER_FILES = ('tiny-encoder.int8.onnx', 'tiny-decoder.int8.onnx', 'tiny-tokens.txt')
 
 
-class SherpaWake:
-    """CPU streaming open-vocabulary keyword spotter; only the named aliases qualify."""
+def normalize_wake_pcm(pcm):
+    """Normalize one bounded PCM clip toward -22 dBFS RMS with peak headroom."""
+    if not isinstance(pcm, bytes) or not 0 < len(pcm) <= WAKE_ASR_SAMPLES * 2 or len(pcm) % 2:
+        raise AudioContractError('invalid wake ASR PCM')
+    fmt = f'<{len(pcm) // 2}h'
+    samples = struct.unpack(fmt, pcm)
+    peak = max(abs(x) for x in samples)
+    if not peak:
+        return pcm
+    rms = sqrt(sum(x * x for x in samples) / len(samples))
+    gain = min(8.0, 2621 / rms, 27852 / peak)
+    return struct.pack(fmt, *(round(x * gain) for x in samples))
 
-    def __init__(self, model_dir, keywords_file):
+
+class WhisperTinyLocal:
+    """Unprompted multilingual Whisper tiny; raw audio and text stay in RAM."""
+
+    def __init__(self, model_dir):
+        root = Path(model_dir) / 'sherpa-onnx-whisper-tiny'
+        if not all((root / name).is_file() for name in _WHISPER_FILES):
+            raise AudioContractError('local multilingual Whisper tiny files missing')
         import numpy as np
         import sherpa_onnx
 
         self.np = np
-        root = Path(model_dir)
-        self.backend = sherpa_onnx.KeywordSpotter(
-            tokens=str(root / 'tokens.txt'),
-            encoder=str(root / 'encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx'),
-            decoder=str(root / 'decoder-epoch-13-avg-2-chunk-8-left-64.onnx'),
-            joiner=str(root / 'joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx'),
-            num_threads=1, provider='cpu', num_trailing_blanks=1,
-            keywords_score=2.0, keywords_threshold=.25, keywords_file=str(keywords_file))
-        self.reset()
+        encoder, decoder, tokens = (str(root / name) for name in _WHISPER_FILES)
+        self.backend = sherpa_onnx.OfflineRecognizer.from_whisper(
+            encoder=encoder, decoder=decoder, tokens=tokens, language='', task='transcribe',
+            num_threads=2, provider='cpu')  # Default padding preserved the isolated-word control.
 
-    def reset(self):
-        self.stream = self.backend.create_stream()
-
-    def feed(self, pcm):
-        samples = self.np.frombuffer(pcm, dtype='<i2').astype('float32') / 32768
-        self.stream.accept_waveform(16000, samples)
-        for _ in range(32):  # Bounded overload protection, including final silence padding.
-            if not self.backend.is_ready(self.stream):
-                return False
-            self.backend.decode_stream(self.stream)
-            if self.backend.get_result(self.stream).strip().upper() in {'GLADIS', 'GLADYS'}:
-                return True
-        raise AudioContractError('keyword decoder exceeded its work budget')
+    def __call__(self, normalized_pcm):
+        samples = self.np.frombuffer(normalized_pcm, dtype='<i2').astype('float32') / 32768
+        stream = self.backend.create_stream()
+        stream.accept_waveform(16000, samples)
+        self.backend.decode_stream(stream)
+        return stream.result.text
 
 
-def load_neural(model_dir, keywords_file):
+def load_neural(model_dir):
     root = Path(model_dir)
-    files = ('silero_vad.onnx', 'tokens.txt', 'encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx',
-             'decoder-epoch-13-avg-2-chunk-8-left-64.onnx', 'joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx')
-    if not all((root / name).is_file() for name in files):
-        raise AudioContractError('local Silero / sherpa model files missing')
-    expected = [phones + ' @' + alias for phones, alias in KEYWORDS]
-    if Path(keywords_file).read_text(encoding='ascii').splitlines() != expected:
-        raise AudioContractError('unexpected wake keyword configuration')
-    return SileroVad(SileroOnnx(root / 'silero_vad.onnx')), SherpaWake(root, keywords_file)
+    if not (root / 'silero_vad.onnx').is_file():
+        raise AudioContractError('local Silero model file missing')
+    return SileroVad(SileroOnnx(root / 'silero_vad.onnx')), WhisperTinyLocal(root)

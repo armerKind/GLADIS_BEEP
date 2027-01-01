@@ -114,7 +114,7 @@ def parse_args(argv=None):
                    help='Digital playback gain, clamped to 1.0..8.0 with limiter')
     p.add_argument('--calibrate-mic', action='store_true',
                    help='Local-only, three seconds silence then three seconds speech; no cloud or recording file')
-    p.add_argument('--wake-model-dir', type=Path, help='Local Silero and sherpa ONNX files, required for live mic')
+    p.add_argument('--wake-model-dir', type=Path, help='Local Silero and multilingual Whisper tiny ONNX files')
     args = p.parse_args(argv)
     if sum((args.calibrate_mic, args.offline_demo, args.speak, args.read_context)) > 1:
         p.error('choose only one mode')
@@ -578,8 +578,7 @@ def live(bank: SemanticMemory, args) -> None:
         raise SystemExit('--duration must be within [1, 600]')
     if not args.wake_model_dir:
         raise SystemExit('live mic requires --wake-model-dir; no RMS or ungated fallback')
-    vad, spotter = load_neural(args.wake_model_dir,
-                              Path(__file__).resolve().parents[1] / 'config' / 'gladis-keywords.txt')
+    vad, local_asr = load_neural(args.wake_model_dir)
     origin = bridge_origin(args.bridge_url or 'http://127.0.0.1:8766')
     idle = direct_mic_epoch(origin)
     if idle is None:
@@ -679,7 +678,7 @@ def live(bank: SemanticMemory, args) -> None:
             transcribe=asr, compose_reply=reply, synthesize=tts, play=play,
             now_robot=lambda: stream.time,
             read_authority=lambda: (None, None, args.consent), person_id=args.person_id,
-            wake_gate=WakeGate(spotter))
+            wake_gate=WakeGate(local_asr))
         deadline = time.monotonic() + args.duration
         cutoff = stream.time
         print('Local wake gate active; half-duplex, no motor authority.', flush=True)

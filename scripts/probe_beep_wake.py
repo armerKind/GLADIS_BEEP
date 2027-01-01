@@ -20,13 +20,21 @@ from scripts.run_social_voice import (calibration_cue, pcm_48k_to_16k,
                                       speaker_card, usb_mic_device, _bridge_open)
 
 
-def measure(source, vad, spotter):
+def measure(source, vad, local_asr, *, measured=False):
     vad.reset()
-    wake = WakeGate(spotter, followup_s=0)
+    decode_times = []
+
+    def decode(pcm):
+        started = time.monotonic()
+        text = local_asr(pcm)
+        decode_times.append(round(1000 * (time.monotonic() - started)))
+        return text
+
+    wake = WakeGate(decode, followup_s=0)
     gate = BargeInGate(FrameAlignedEcho('wake-probe', 'local', delay_s=0, echo_gain=0), vad)
     edges, onset, hits, approved, count = 0, None, [], 0, 0
-    for i, pcm in enumerate(source):
-        stamp = i * .02
+    for i, item in enumerate(source):
+        pcm, stamp = item if measured else (item, i * .02)
         frame = AudioFrame('wake-probe', 'local', i, stamp, 'measured_capture', pcm)
         speech = gate.observe(frame, playback_active=False)
         if speech.audio_event == 'vad_onset':
@@ -36,11 +44,14 @@ def measure(source, vad, spotter):
         if result.detected:
             if onset is None:
                 raise RuntimeError('wake without neural onset')
-            hits.append(round(1000 * (stamp + .02 - onset)))
+            hits.append(round(1000 * (time.monotonic() - onset)) if measured else
+                        round(1000 * (stamp + .02 - onset)) + decode_times[-1])
         approved += int(result.approved)
         count += 1
     return {'frames': count, 'speech_onsets': edges, 'wake_hits': len(hits),
-            'vad_onset_to_wake_ms': hits, 'accepted_segments': approved}
+            'vad_onset_to_wake_ms': hits, 'local_decode_ms': decode_times,
+            'onset_clock': 'portaudio_adc' if measured else 'synthetic_frames_plus_decode',
+            'accepted_segments': approved}
 
 
 def generated_noise():
@@ -54,7 +65,7 @@ def generated_noise():
         yield struct.pack('<320h', *values)
 
 
-def physical(args, vad, spotter):
+def physical(args, vad, local_asr):
     import sounddevice as sd
 
     def stationary():
@@ -62,9 +73,10 @@ def physical(args, vad, spotter):
             data = json.loads(r.read(131073))
         s = data['status']
         if (data['mission'] is not None or s['moving'] is not False or s['motion_lease_id'] is not None
-                or s['fall_suspected'] is not False or s['posture_uncertain'] is not False):
+                or s['fall_suspected'] is not False or s['posture_uncertain'] is not False
+                or s.get('audio_playback_active') is True):
             raise RuntimeError('stationary mic gate refused')
-        return s['boot_id'], s['last_command'], s['last_command_at']
+        return s['boot_id'], s['last_command'], s['last_command_at'], s.get('audio_playback_sequence')
 
     expected = stationary()
     mic = usb_mic_device(sd, args.mic_name)
@@ -77,28 +89,36 @@ def physical(args, vad, spotter):
         frames = queue.Queue(maxsize=seconds * 50)
         failed = []
 
-        def receive(raw, frames_count, _time, status):
+        def receive(raw, frames_count, clock, status):
             if status or frames_count != 960:
                 failed.append(True)
                 raise sd.CallbackAbort
             try:
-                frames.put_nowait(bytes(raw))
+                # Translate PortAudio's ADC clock to this process's monotonic clock.
+                stamp = time.monotonic() + (clock.inputBufferAdcTime - clock.currentTime)
+                frames.put_nowait((bytes(raw), stamp))
             except queue.Full:
                 raise sd.CallbackStop
 
         with sd.RawInputStream(device=mic, samplerate=48000, channels=1,
                                dtype='int16', blocksize=960, latency='high', callback=receive):
-            for _ in range(50 * seconds):
+            anchor = None
+            for i in range(50 * seconds):
                 try:
-                    raw = frames.get(timeout=2)
+                    raw, stamp = frames.get(timeout=2)
                 except queue.Empty as exc:
                     raise RuntimeError('ALSA capture interrupted; trial invalid') from exc
-                yield pcm_48k_to_16k(raw)
+                if i % 25 == 0 and stationary() != expected:
+                    raise RuntimeError('bridge boot, playback or last command changed')
+                # Smooth callback-arrival jitter on contiguous fixed-size ADC blocks.
+                if anchor is None:
+                    anchor = stamp
+                yield pcm_48k_to_16k(raw), anchor + .02 * i
             if failed:
                 raise RuntimeError('ALSA capture overflow invalidates trial')
 
     if args.phase == 'idle':
-        rows = [measure(capture(30), vad, spotter)]
+        rows = [measure(capture(30), vad, local_asr, measured=True)]
     else:
         card = speaker_card(subprocess.check_output(['aplay', '-l'], text=True, timeout=5))
         rows = []
@@ -107,7 +127,7 @@ def physical(args, vad, spotter):
                 raise RuntimeError('bridge boot or last command changed')
             calibration_cue(card)  # No microphone capture during the cue.
             time.sleep(.15)
-            rows.append(measure(capture(4), vad, spotter))
+            rows.append(measure(capture(4), vad, local_asr, measured=True))
             time.sleep(.75)
     if stationary() != expected:
         raise RuntimeError('bridge boot or last command changed')
@@ -125,10 +145,9 @@ def main():
     args = p.parse_args()
     if not 1 <= args.trials <= 6:
         p.error('--trials must be 1..6')
-    config = Path(__file__).resolve().parents[1] / 'config' / 'gladis-keywords.txt'
-    vad, spotter = load_neural(args.model_dir, config)
-    result = (measure(generated_noise(), vad, spotter) if args.phase == 'synthetic'
-              else physical(args, vad, spotter))
+    vad, local_asr = load_neural(args.model_dir)
+    result = (measure(generated_noise(), vad, local_asr) if args.phase == 'synthetic'
+              else physical(args, vad, local_asr))
     print(json.dumps(result), flush=True)
 
 
