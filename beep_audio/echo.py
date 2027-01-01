@@ -13,7 +13,7 @@ import struct
 from typing import Protocol
 
 from .capture import AudioContractError, AudioFrame, _identity, _pcm
-from .vad import HysteresisVad
+from .vad import SpeechVad
 
 
 @dataclass(frozen=True)
@@ -105,7 +105,7 @@ class EchoProcessor(Protocol):
 class BargeInGate:
     """Never closes the mic during TTS. No reference means no asserted barge-in."""
 
-    def __init__(self, echo: EchoProcessor, vad: HysteresisVad):
+    def __init__(self, echo: EchoProcessor, vad: SpeechVad):
         self.echo, self.vad = echo, vad
         self._last_capture_seq = -1
         self._last_capture_stamp = -1.0

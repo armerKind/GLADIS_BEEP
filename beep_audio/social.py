@@ -174,6 +174,14 @@ class SocialHandoff:
         self._preroll.clear()
         self._preroll_owner = None
 
+    def discard_capture(self) -> None:
+        """Discard local PCM and pending receipts on a half-duplex boundary."""
+        self._clear()
+        self._pending.clear()
+
+    def discard_request(self, utterance_id: str) -> None:
+        self._pending.pop(utterance_id, None)
+
     def observe(self, frame: AudioFrame, decision: BargeDecision, *,
                 mission_id: str | None, lease_id: str | None,
                 upload_consented: bool) -> SocialAction:

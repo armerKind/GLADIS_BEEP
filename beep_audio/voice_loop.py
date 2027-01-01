@@ -14,6 +14,7 @@ from beep_agent.memory import SemanticMemory
 from .capture import AudioFrame, AudioContractError
 from .echo import BargeInGate
 from .social import PlaybackReceipt, SocialHandoff, SocialTranscript, TranscriptResult, TranscriptionRequest, validate_turn_id
+from .wake import WakeGate
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,7 @@ class VoiceLoop:
                  read_authority: Callable[[], tuple[str | None, str | None, bool]],
                  person_id: str | None = None,
                  extract_memory: Callable[[SocialTranscript, DialogueContext], dict | None] | None = None,
-                 proactive_cooldown_s: float = 30.0):
+                 proactive_cooldown_s: float = 30.0, wake_gate: WakeGate | None = None):
         if (not isinstance(gate, BargeInGate) or not isinstance(handoff, SocialHandoff)
                 or not isinstance(memory, SemanticMemory)
                 or (gate.echo.session_id, gate.echo.boot_id) !=
@@ -128,6 +129,8 @@ class VoiceLoop:
         self._last_spoken_at: float | None = None
         self._current_room: str | None = None
         self._history: list[dict[str, str]] = []
+        self.wake_gate = wake_gate
+        self._playing = False
 
     @property
     def history(self) -> tuple[dict[str, str], ...]:
@@ -197,9 +200,12 @@ class VoiceLoop:
         if self.read_authority() != authority:
             return VoiceOutcome("owner_changed_before_playback"), updates
         try:
+            self._playing = True
             playback_result = self.play(audio)
         except OSError:
             playback_result = PlaybackReceipt('ambiguous')
+        finally:
+            self._playing = False
         receipt = (playback_result if isinstance(playback_result, PlaybackReceipt) else
                    PlaybackReceipt('confirmed' if playback_result is True else 'unconfirmed'))
         if not receipt.audio_confirmed:
@@ -212,6 +218,8 @@ class VoiceLoop:
 
     def initiate_turn(self, trigger: str = "session_start",
                       visual_context: str | None = None) -> VoiceOutcome:
+        if self.wake_gate is not None:
+            return VoiceOutcome("wake_required")
         if trigger not in _TRIGGERS:
             raise AudioContractError("unknown proactive trigger")
         authority = self.read_authority()
@@ -235,10 +243,23 @@ class VoiceLoop:
             return VoiceOutcome("initiated", reply=outcome.reply)
         return outcome
 
-    def process(self, frame: AudioFrame, *, visual_context: str | None = None) -> VoiceOutcome:
+    def suspend_mic(self, *, close_follow=True) -> None:
+        self.gate.vad.reset()
+        self.handoff.discard_capture()
+        if self.wake_gate is not None:
+            self.wake_gate.reset(close_follow=close_follow)
+
+    def process(self, frame: AudioFrame, *, visual_context: str | None = None, playback_active: bool = False) -> VoiceOutcome:
         """Process measured capture while playback is inactive (no commissioned AEC)."""
+        if playback_active or self._playing:
+            self.suspend_mic()
+            return VoiceOutcome("playback_muted")
         mission, lease, consent = self.read_authority()
+        if self.wake_gate is not None and (not consent or mission is not None or lease is not None):
+            self.suspend_mic()
+            return VoiceOutcome("no_consent")
         decision = self.gate.observe(frame, playback_active=False)
+        wake = self.wake_gate.observe(frame, decision) if self.wake_gate is not None else None
         action = self.handoff.observe(frame, decision, mission_id=mission, lease_id=lease,
                                       upload_consented=consent)
         if not consent:
@@ -246,6 +267,9 @@ class VoiceLoop:
         if action.transcription is None:
             return VoiceOutcome("utterance_aborted" if action.utterance_aborted else "listening")
         request = action.transcription
+        if wake is not None and (not wake.approved or self.read_authority() != (mission, lease, consent)):
+            self.handoff.discard_request(request.utterance_id)
+            return VoiceOutcome("wake_required" if not wake.approved else "owner_changed_before_asr")
         text = self.transcribe(request)
         current = self.read_authority()
         if not isinstance(text, str) or not text.strip() or len(text) > 1000:
@@ -270,12 +294,14 @@ class VoiceLoop:
             updates = _memory_updates(None, accepted.text)
         outcome, _ = self._speak(response, current)
         if outcome.state != "replied":
-            return VoiceOutcome(outcome.state, accepted.text, outcome.reply)
+            return VoiceOutcome(outcome.state, accepted.text, outcome.reply, playback=outcome.playback)
+        if self.wake_gate is not None:
+            self.wake_gate.confirmed_reply_ended(self._last_spoken_at)
         self._remember(accepted, outcome.reply or "", updates)
         self._history.extend(({"role": "user", "content": accepted.text[:240]},
                               {"role": "assistant", "content": outcome.reply or ""}))
         self._history = self._history[-8:]
-        return VoiceOutcome("replied", accepted.text, outcome.reply, True)
+        return VoiceOutcome("replied", accepted.text, outcome.reply, True, playback=outcome.playback)
 
     def _remember(self, transcript: SocialTranscript, reply: str, suggested: dict) -> None:
         text = transcript.text

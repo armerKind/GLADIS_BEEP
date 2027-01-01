@@ -3,7 +3,7 @@
 
 --speak accepts a consented Telegram transcript and an externally composed
 reply; no USB microphone, ASR, chat API key or separate chat client is used.
---offline-demo needs no hardware. Legacy live microphone mode is not commissioned.
+--offline-demo needs no hardware. Direct live mic requires local wake models.
 """
 from __future__ import annotations
 
@@ -34,10 +34,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from beep_agent.memory import SemanticMemory
 from beep_audio.capture import AudioFrame
 from beep_audio.echo import BargeInGate, FrameAlignedEcho
+from beep_audio.neural import load_neural
 from beep_audio.social import (PlaybackReceipt, SocialHandoff, VOICE_SINKS, VoiceTiming,
                                claim_voice_turn, validate_turn_id)
 from beep_audio.vad import HysteresisVad
 from beep_audio.voice_loop import VoiceLoop, VoiceOutcome
+from beep_audio.wake import WakeGate
 
 
 TTS_VOICES = {
@@ -112,6 +114,7 @@ def parse_args(argv=None):
                    help='Digital playback gain, clamped to 1.0..8.0 with limiter')
     p.add_argument('--calibrate-mic', action='store_true',
                    help='Local-only, three seconds silence then three seconds speech; no cloud or recording file')
+    p.add_argument('--wake-model-dir', type=Path, help='Local Silero and sherpa ONNX files, required for live mic')
     args = p.parse_args(argv)
     if sum((args.calibrate_mic, args.offline_demo, args.speak, args.read_context)) > 1:
         p.error('choose only one mode')
@@ -122,10 +125,13 @@ def parse_args(argv=None):
             validate_speech_route(args)
         except ValueError as exc:
             p.error(str(exc))
+    live_mode = not any((args.calibrate_mic, args.offline_demo, args.speak, args.read_context))
     if not args.speak and any((args.heard_text, args.reply, args.memory_updates_json,
-                               args.tts_audio_file, args.bridge_url, args.sink, args.turn_id,
+                               args.tts_audio_file, args.sink, args.turn_id,
                                args.telegram_audio_out, *(getattr(args, key) is not None for key in UPSTREAM_STAMPS))):
         p.error('turn fields require --speak')
+    if args.bridge_url and not (live_mode or args.speak):
+        p.error('--bridge-url requires live mic or --speak')
     if not args.calibrate_mic and args.memory_file is None:
         p.error('--memory-file is required except for --calibrate-mic')
     if not math.isfinite(args.speaker_gain):
@@ -548,11 +554,36 @@ def offline_demo(bank: SemanticMemory) -> None:
            'motor_authority': False})
 
 
+def direct_mic_epoch(origin):
+    """An idle, stationary snapshot with a playback generation, or fail closed."""
+    try:
+        with _bridge_open(origin + '/mission', timeout=.5) as response:
+            data = json.loads(response.read(131_073))
+        state = data['status']
+        boot, seq = state['boot_id'], state['audio_playback_sequence']
+        if (data['mission'] is None and state['moving'] is False
+                and state['motion_lease_id'] is None and state['posture_uncertain'] is False
+                and state['fall_suspected'] is False and state['audio_playback_active'] is False
+                and type(seq) is int and seq >= 0 and isinstance(boot, str) and boot):
+            return boot, seq
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
 def live(bank: SemanticMemory, args) -> None:
     if not args.consent:
         raise SystemExit('live mic/cloud mode requires --consent')
     if not 1 <= args.duration <= 600:
         raise SystemExit('--duration must be within [1, 600]')
+    if not args.wake_model_dir:
+        raise SystemExit('live mic requires --wake-model-dir; no RMS or ungated fallback')
+    vad, spotter = load_neural(args.wake_model_dir,
+                              Path(__file__).resolve().parents[1] / 'config' / 'gladis-keywords.txt')
+    origin = bridge_origin(args.bridge_url or 'http://127.0.0.1:8766')
+    idle = direct_mic_epoch(origin)
+    if idle is None:
+        raise SystemExit('live mic requires a stationary bridge with audio playback telemetry')
     key = os.environ.get('OPENAI_API_KEY')
     if not key:
         raise SystemExit('OPENAI_API_KEY must be configured outside chat')
@@ -563,13 +594,14 @@ def live(bank: SemanticMemory, args) -> None:
     import requests
 
     mic = usb_mic_device(sd, args.mic_name)
-    listing = subprocess.run(['aplay', '-l'], text=True, capture_output=True, check=True, timeout=5).stdout
-    card = speaker_card(listing)
-    set_speaker_mixer(card)
-    speaker = f'plughw:{card},0'
+    session_id, boot = uuid4().hex, idle[0]
+    epoch: list[tuple[str, int] | None] = [idle]
+    token: list[dict | None] = [None]
     headers = {'Authorization': 'Bearer ' + key}
 
     def asr(request):
+        if direct_mic_epoch(origin) != epoch[0]:
+            return ''  # A speaker transition or lost readback is not consent to upload.
         audio = BytesIO()
         with wave.open(audio, 'wb') as wav:
             wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000)
@@ -582,7 +614,7 @@ def live(bank: SemanticMemory, args) -> None:
 
     def reply(transcript, context):
         system = (
-            'You are GLADIS speaking through a small robot dog. Speak in English, '
+            'You are GLADIS speaking through a small robot dog. Reply in the input language; default to English. Be '
             'dryly witty, curious, slightly deadpan and warm underneath. Make natural '
             'small talk; ask for a name, room or interest gently when genuinely unknown, '
             'never like a survey. Do not claim to recognize anyone by face or voice. '
@@ -605,6 +637,9 @@ def live(bank: SemanticMemory, args) -> None:
         return json.loads(response.json()['choices'][0]['message']['content'])
 
     def tts(text):
+        token[0] = stationary_audio_preflight(origin)
+        if token[0] is None or token[0]['boot_id'] != boot or direct_mic_epoch(origin) != epoch[0]:
+            raise RuntimeError('stationary speaker preflight lost')
         response = requests.post('https://api.openai.com/v1/audio/speech',
             headers=headers, json={'model': 'gpt-4o-mini-tts', 'voice': 'alloy',
                                   'response_format': 'mp3', 'input': text}, timeout=10)
@@ -612,21 +647,23 @@ def live(bank: SemanticMemory, args) -> None:
         return response.content
 
     def play(audio):
-        converted = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error',
-             '-i', 'pipe:0', '-filter:a', speaker_filter(args.speaker_gain), '-f', 'wav', 'pipe:1'],
-             input=audio, capture_output=True, timeout=15, check=True)
-        result = subprocess.run(['aplay', '-q', '-D', speaker], input=converted.stdout,
-                                capture_output=True, timeout=20)
-        return result.returncode == 0
+        preflight, token[0] = token[0], None
+        captured = epoch[0]
+        if preflight is None or captured is None or direct_mic_epoch(origin) != captured:
+            return PlaybackReceipt('rejected')
+        receipt = bridge_playback_receipt(audio, args.speaker_gain, origin, preflight=preflight,
+                                          turn_id='mic:' + uuid4().hex)
+        if receipt.audio_confirmed and direct_mic_epoch(origin) != (boot, captured[1] + 1):
+            return PlaybackReceipt('ambiguous', receipt.http_status)
+        return receipt
 
-    frames: queue.Queue[AudioFrame] = queue.Queue(maxsize=250)
+    frames: queue.Queue[AudioFrame] = queue.Queue(maxsize=15)
     counter = [0]
-    stream = None
     def capture(indata, frame_count, clock_info, status):
         if frame_count != 960 or status:
             counter[0] += 1  # Discontinuity invalidates pending utterances.
             return
-        frame = AudioFrame('social-session', 'social-boot', counter[0],
+        frame = AudioFrame(session_id, boot, counter[0],
                            clock_info.inputBufferAdcTime, 'measured_capture',
                            pcm_48k_to_16k(bytes(indata)))
         counter[0] += 1
@@ -637,44 +674,49 @@ def live(bank: SemanticMemory, args) -> None:
 
     with sd.RawInputStream(device=mic, samplerate=48000, channels=1,
                            dtype='int16', blocksize=960, callback=capture) as stream:
-        loop = VoiceLoop(BargeInGate(FrameAlignedEcho('social-session', 'social-boot',
-            delay_s=0, echo_gain=0), HysteresisVad(onset_rms=args.onset_rms,
-            offset_rms=args.offset_rms)), SocialHandoff('social-session', 'social-boot'), bank,
+        loop = VoiceLoop(BargeInGate(FrameAlignedEcho(session_id, boot,
+            delay_s=0, echo_gain=0), vad), SocialHandoff(session_id, boot), bank,
             transcribe=asr, compose_reply=reply, synthesize=tts, play=play,
             now_robot=lambda: stream.time,
-            read_authority=lambda: (None, None, args.consent), person_id=args.person_id)
+            read_authority=lambda: (None, None, args.consent), person_id=args.person_id,
+            wake_gate=WakeGate(spotter))
         deadline = time.monotonic() + args.duration
-        print('Microphone-only turn taking active; no AEC or motor authority.', flush=True)
-        try:
-            greeting = loop.initiate_turn(args.greet_trigger, args.visual_context)
-            print('social:', greeting.state, flush=True)
-        except (requests.RequestException, OSError, subprocess.SubprocessError, ValueError) as exc:
-            print('social greeting failed:', type(exc).__name__, flush=True)
-        # The greeting played while capture continued. Discard speaker echo.
-        while True:
-            try:
-                frames.get_nowait()
-            except queue.Empty:
-                break
+        cutoff = stream.time
+        print('Local wake gate active; half-duplex, no motor authority.', flush=True)
         while time.monotonic() < deadline:
+            batch = []
             try:
-                frame = frames.get(timeout=.5)
+                for _ in range(5):
+                    batch.append(frames.get(timeout=.15))
             except queue.Empty:
+                pass
+            sample = direct_mic_epoch(origin)
+            if sample != epoch[0] or sample is None or sample[0] != boot:
+                # The whole batch is discarded even if another sender's reply
+                # began and ended between polls. The sequence exposes that gap.
+                loop.suspend_mic()
+                epoch[0] = sample
+                cutoff = stream.time + .25
                 continue
-            try:
-                outcome = loop.process(frame)
-            except (requests.RequestException, OSError, subprocess.SubprocessError, ValueError) as exc:
-                print('social turn failed:', type(exc).__name__, flush=True)
-                outcome = None
-            if outcome is not None and outcome.state not in ('listening', 'utterance_aborted'):
+            for frame in batch:
+                if frame.acquired_at_robot < cutoff:
+                    continue
+                try:
+                    outcome = loop.process(frame)
+                except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
+                    print('social turn failed:', type(exc).__name__, flush=True)
+                    outcome = VoiceOutcome('turn_failed')
+                if outcome.state in ('listening', 'wake_required', 'utterance_aborted'):
+                    continue
                 print('social:', outcome.state, flush=True)
-                # Cloud and speaker operations block the consumer, not capture.
-                # Discard old utterance/echo frames before listening again.
-                while True:
-                    try:
-                        frames.get_nowait()
-                    except queue.Empty:
-                        break
+                after = direct_mic_epoch(origin)
+                preserve = outcome.state == 'replied' and after == (boot, sample[1] + 1)
+                loop.suspend_mic(close_follow=not preserve)
+                epoch[0] = after
+                cutoff = stream.time + .25
+                if outcome.playback is not None and outcome.playback.delivery == 'ambiguous':
+                    return  # End the mic session; possible remote playback, no replay.
+                break
 
 
 def main():

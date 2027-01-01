@@ -133,6 +133,28 @@ class TelegramVoiceHandoffTests(unittest.TestCase):
         self.assertEqual(play().http_status, 409)
         self.player.assert_called_once()
 
+    def test_mic_epoch_sees_external_playback_and_recovers_after_failure(self):
+        started, end = threading.Event(), threading.Event()
+        def fake_play(*_):
+            started.set()
+            if not end.wait(3):
+                raise AssertionError('test never released playback')
+            raise RuntimeError('fake converter failure')
+
+        self.player.side_effect = fake_play
+        before = voice.direct_mic_epoch(self.origin)
+        self.assertIsNotNone(before)
+        assert before is not None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(self.deliver)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertIsNone(voice.direct_mic_epoch(self.origin))
+            finally:
+                end.set()
+            self.assertEqual(fut.result(2)['delivery'], 'ambiguous')
+        self.assertEqual(voice.direct_mic_epoch(self.origin), (before[0], before[1] + 1))
+
     def test_response_dropped_after_play_starts_is_ambiguous_and_never_replayed(self):
         self.drop_receipt = True
         self.player.side_effect = lambda *_: time.time()

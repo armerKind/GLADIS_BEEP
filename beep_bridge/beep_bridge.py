@@ -226,6 +226,8 @@ state = {
     "motion_lease_id": None,
     "motion_lease_source": None,
     "startup_app_stop_confirmed": None,  # Set by main() for deployed app mode.
+    "audio_playback_active": False,  # Readback only; not a new admission lock.
+    "audio_playback_sequence": 0,
     "last_frame_at": None,
     "last_frame_bytes": None,
     "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "dead_reckoning", "confidence": 0.25, "scan_match_score": None},
@@ -4272,7 +4274,15 @@ class Handler(BaseHTTPRequestHandler):
             if stamp is None:
                 self.send_json({"ok": False, "error": "stationary preflight expired or owner changed"}, 409)
                 return
-            play_start = play_bridge_audio(audio, gain)
+            with state_lock:
+                state['audio_playback_sequence'] += 1
+                state['audio_playback_active'] = True
+            try:
+                play_start = play_bridge_audio(audio, gain)
+            finally:
+                with state_lock:
+                    state['audio_playback_active'] = False
+
             self.send_json({"ok": True, "audio_confirmed": audio_authority_unchanged(stamp),
                             "boot_id": stamp[0], "turn_id": turn_id[0],
                             "bridge_play_start": play_start, "bridge_play_start_quality": "software_only",

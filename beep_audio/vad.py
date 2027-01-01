@@ -3,8 +3,18 @@ from __future__ import annotations
 
 from math import isfinite, sqrt
 import struct
+from typing import Protocol
 
 from .capture import AudioContractError, _pcm
+
+
+class SpeechVad(Protocol):
+    active: bool
+
+    def reset(self) -> None: ...
+    def clear_partial(self) -> None: ...
+    def abort(self) -> bool: ...
+    def observe(self, pcm_s16le: bytes) -> str | None: ...
 
 
 class HysteresisVad:
